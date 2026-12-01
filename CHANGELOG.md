@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.10]
+
+### Fixed
+
+- `elo map sync` no longer indexes hidden folders (except `.storybook`, `.vitepress`, `.vuepress`, `.docusaurus`, `.github`) or linked git worktrees (a `.git` file pointing into `.git/worktrees/`; submodules are still indexed), and the hook's one-file update skips them too. A skipped folder named with `--target` is recorded, walked by later full syncs and kept fresh by the hook. On a workspace with dozens of worktree copies the map went from 155,704 files and 14 GB (139,156 stale, 20 s per query) to 6,626 files and 1.2 GB (0.9 s per query, 2 min full sync).
+
 ## [0.3.9]
 
 ### Added

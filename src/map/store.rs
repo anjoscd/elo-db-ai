@@ -19,18 +19,116 @@ const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 /// Files modified this recently are always hashed: mtime alone cannot prove them unchanged.
 const RACY_WINDOW_NANOS: i64 = 2_000_000_000;
 
+/// Folders the map never walks into: build output and caches (`SKIP_DIRS`), hidden
+/// folders (`.cache`, `.git`, ...) except known config folders
+/// (`KEEP_HIDDEN`), and linked git worktrees (a `.git` file pointing into
+/// `.git/worktrees/`): they are copies of code indexed elsewhere. Submodules are code
+/// and stay. A folder named with `--target` is indexed anyway (see `explicit_roots`).
+fn skipped_dir(path: &Path, name: &str) -> bool {
+    if name.starts_with('.') {
+        return !KEEP_HIDDEN
+            .iter()
+            .any(|keep| name.eq_ignore_ascii_case(keep));
+    }
+    SKIP_DIRS.iter().any(|skip| name.eq_ignore_ascii_case(skip)) || linked_worktree(path)
+}
+
+/// A linked worktree has a `.git` file whose `gitdir:` ends in `.git/worktrees/<name>`;
+/// a submodule's ends in `modules/<name>`, even when the superproject is itself a
+/// worktree (`.git/worktrees/<wt>/modules/<name>`).
+fn linked_worktree(path: &Path) -> bool {
+    let git = path.join(".git");
+    if !git.is_file() {
+        return false;
+    }
+    let Ok(text) = fs::read_to_string(&git) else {
+        return false;
+    };
+    let Some(target) = text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("gitdir:"))
+    else {
+        return false;
+    };
+    let target = target.trim().replace('\\', "/");
+    let target = target.trim_end_matches('/');
+    target
+        .rsplit_once("/worktrees/")
+        .is_some_and(|(_, name)| !name.is_empty() && !name.contains('/'))
+}
+
+/// Hidden folders that hold project code or config, indexed like any other folder.
+const KEEP_HIDDEN: &[&str] = &[
+    ".storybook",
+    ".vitepress",
+    ".vuepress",
+    ".docusaurus",
+    ".github",
+];
+
 const SKIP_DIRS: &[&str] = &[
     "node_modules",
     "dist",
     "build",
-    ".git",
     "target",
-    ".elo",
-    ".next",
-    ".turbo",
     "coverage",
     "vendor",
 ];
+
+/// True when `dir` or a folder between it and `root` is one the map skips.
+fn under_skipped(root: &Path, dir: &Path) -> bool {
+    let mut current = dir;
+    while current != root && current.starts_with(root) {
+        let name = current
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if skipped_dir(current, &name) {
+            return true;
+        }
+        match current.parent() {
+            Some(up) => current = up,
+            None => break,
+        }
+    }
+    false
+}
+
+/// Folders (relative, no trailing slash) indexed on request with `--target` although the
+/// map would skip them: the full sync walks them too and the hook keeps them fresh.
+fn explicit_roots(conn: &Connection) -> Vec<String> {
+    let query = || -> rusqlite::Result<Vec<String>> {
+        let mut stmt = conn.prepare("SELECT substr(key, 8) FROM meta WHERE key LIKE 'target:%'")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect()
+    };
+    query().unwrap_or_default()
+}
+
+/// `root` joined with a stored relative path, one component at a time (stored paths
+/// use `/`, which a verbatim Windows path would not split).
+fn join_rel(root: &Path, rel: &str) -> PathBuf {
+    rel.split('/')
+        .filter(|part| !part.is_empty())
+        .fold(root.to_path_buf(), |path, part| path.join(part))
+}
+
+/// The deepest explicit root holding the file `rel`, if any (a file is never a root).
+fn explicit_root_of<'a>(rel: &str, roots: &'a [String]) -> Option<&'a String> {
+    roots
+        .iter()
+        .filter(|root| rel.starts_with(&format!("{root}/")))
+        .max_by_key(|root| root.len())
+}
+
+/// Whether the folder `parent` (holding the file `rel`) is outside every skipped folder,
+/// counting an explicit root as allowed but still skipping folders below it.
+fn walkable(root: &Path, parent: &Path, rel: &str, roots: &[String]) -> bool {
+    match explicit_root_of(rel, roots) {
+        Some(explicit) => !under_skipped(&join_rel(root, explicit), parent),
+        None => !under_skipped(root, parent),
+    }
+}
 
 const TABLES: &[&str] = &[
     "files",
@@ -199,11 +297,31 @@ impl MapStore {
                 "file outside the root or unsupported".into(),
             ));
         }
+        if !parent.starts_with(&root) {
+            return Err(MapError::Invalid("file outside the root".into()));
+        }
         let rel = relative(&root, &path);
         let db_path = root.join(crate::store::DATA_DIR).join("map.db");
         if !db_path.is_file() {
             // No map yet: nothing to update, and no file read for nothing.
             return Err(MapError::Invalid("no map yet".into()));
+        }
+        // The same folders the full sync skips, unless indexed on request with --target;
+        // decided before reading the file.
+        if under_skipped(&root, &parent) {
+            // Same no-wait rule as the write below: a busy map means "skip", never a stall.
+            let roots = Connection::open_with_flags(
+                &db_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .and_then(|conn| {
+                conn.busy_timeout(Duration::ZERO)?;
+                Ok(explicit_roots(&conn))
+            })
+            .unwrap_or_default();
+            if !walkable(&root, &parent, &rel, &roots) {
+                return Err(MapError::Invalid("file in a folder the map skips".into()));
+            }
         }
         let source = match fs::symlink_metadata(&path) {
             Ok(metadata) => {
@@ -280,7 +398,26 @@ impl MapStore {
         let mut unreadable: Vec<String> = Vec::new();
         let mut visited: HashSet<PathBuf> = HashSet::new();
         let now = now_nanos();
+        if !scope.is_empty() && under_skipped(&root, &base) {
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, '1') ON CONFLICT(key) DO NOTHING",
+                params![format!("target:{}", scope.trim_end_matches('/'))],
+            )?;
+        }
         let mut stack = vec![base];
+        // Folders indexed on request stay in the map on any sync that covers them.
+        for extra in explicit_roots(&self.conn) {
+            if !(scope.is_empty() || format!("{extra}/").starts_with(&scope)) {
+                continue;
+            }
+            let dir = join_rel(&root, &extra);
+            // A real folder: no link anywhere on the way (the root is canonical already).
+            let real_folder = fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir())
+                && fs::canonicalize(&dir).is_ok_and(|real| real == dir);
+            if real_folder {
+                stack.push(dir);
+            }
+        }
         while let Some(dir) = stack.pop() {
             let Ok(real) = fs::canonicalize(&dir) else {
                 unreadable.push(format!("{}/", relative(&root, &dir)));
@@ -303,8 +440,7 @@ impl MapStore {
                     continue;
                 }
                 if metadata.is_dir() {
-                    let name = entry.file_name().to_string_lossy().to_lowercase();
-                    if !SKIP_DIRS.contains(&name.as_str()) {
+                    if !skipped_dir(&path, &entry.file_name().to_string_lossy()) {
                         stack.push(path);
                     }
                     continue;

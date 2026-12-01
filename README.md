@@ -242,7 +242,7 @@ elo map query --imports src/auth.ts
 elo map query --impact authenticate --depth 3 --json
 ```
 
-Use `elo map sync --target src` to index a subtree. Queries read the existing index; rerun sync to refresh stale files. Resolution is static and may leave dynamic references unresolved.
+Sync skips build and cache folders (`node_modules`, `target`, `dist`, ...), hidden folders (except `.storybook`, `.vitepress`, `.vuepress`, `.docusaurus`, `.github`) and linked git worktrees (a `.git` file pointing into `.git/worktrees/`), since they are copies of code indexed elsewhere; submodules are indexed. Name a skipped folder with `--target` to index it: it stays in the map on later full syncs and the hook keeps it fresh. Use `elo map sync --target src` to index a subtree. Queries read the existing index; rerun sync to refresh stale files. Resolution is static and may leave dynamic references unresolved.
 
 ### Projects, tasks and handoffs
 

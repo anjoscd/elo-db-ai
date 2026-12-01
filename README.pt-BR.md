@@ -242,7 +242,7 @@ elo map query --imports src/auth.ts
 elo map query --impact authenticate --depth 3 --json
 ```
 
-Use `elo map sync --target src` para indexar uma subpasta. As consultas leem o índice existente; execute sync novamente para atualizar arquivos desatualizados. A resolução é estática e pode deixar referências dinâmicas sem resolução.
+A sincronização pula pastas de build e cache (`node_modules`, `target`, `dist`, ...), pastas ocultas (menos `.storybook`, `.vitepress`, `.vuepress`, `.docusaurus`, `.github`) e cópias de trabalho do git (arquivo `.git` que aponta para `.git/worktrees/`), porque são cópias de código indexado em outro lugar; submódulos são indexados. Para indexar uma pasta pulada, passe-a em `--target`: ela continua no mapa nas sincronizações completas seguintes e o gancho a mantém atualizada. Use `elo map sync --target src` para indexar uma subpasta. As consultas leem o índice existente; execute sync novamente para atualizar arquivos desatualizados. A resolução é estática e pode deixar referências dinâmicas sem resolução.
 
 ### Projetos, tarefas e passagens
 

@@ -210,7 +210,8 @@ Set `[workspace] abstain_below = 0.6` to suppress non-law context when the best 
 - Edges, each typed and reported separately: `imports`, `calls`, `renders` (JSX `<X/>`), `registers_callback`, `re_exports`.
 - Resolution goes through import bindings and `tsconfig` path aliases. Unresolved references are stored with location and reason (`dynamic`, `unknown-binding`, `computed-member`).
 - Every reference query returns `{resolved: [...], unresolved: [...], coverage}`. ELO MUST NOT print a bare "0" when `unresolved` is non-empty for the queried file set.
-- **Freshness:** hooks never reindex synchronously. A file changed after the last index is reported as `stale: [files]` in query results. Reindexing runs on `elo map sync` or a background watcher (deferred).
+- **Walk:** sync and the hook's one-file update skip build and cache folders, hidden folders (name starting with `.`) except `.storybook`, `.vitepress`, `.vuepress`, `.docusaurus` and `.github`, and linked git worktrees (a `.git` file pointing into `.git/worktrees/`); submodules are indexed. A folder named with `--target` is indexed even if it is one of them, is recorded in the map, and is then walked by every full sync and kept fresh by the hook.
+- **Freshness:** the post-tool-use hook reindexes the one file an edit names, synchronously and without waiting for locks; every other change waits for the next `elo map sync`. A file changed after the last index is reported as `stale: [files]` in query results. Reindexing runs on `elo map sync` or a background watcher (deferred).
 
 ## 8. Database map (M4, deferred)
 
