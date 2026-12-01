@@ -4,6 +4,13 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.9]
+
+### Added
+
+- Opening a pointer counts as usage. When the agent opens an item it was pointed to in the same session within the previous 20 events (`elo context <scope> --ids <id>` as the shell command itself, or the `elo_context` tool with the new `ids` list), and the tool's output shows the beginning of the item's text, the post-tool-use hook records it once per session and item. Text, comments, arguments of other commands, calls naming more than three ids and calls without output do not count, and an open never undoes an owner `elo bad` in an optional `item_access` table created on first use (the schema version does not change). It is a confirmation for agent-written candidates, so a held-back candidate can be confirmed while it is only a pointer. Real-use pointer lines now end with `--ids <ids>`, so the open is attributable; benchmark output is unchanged. `elo stats` shows `pointers opened N of M`.
+- `elo maintain` reports items whose own text says they replace another one (by the id of an older item, or by quoting its title, id or at least 12 characters of its text, within 120 characters after "substitui", "replaces", "supersedes", "revoga" or "revokes" not denied by "não", "not", "never" or "nunca"; laws and rules with each other, other kinds only with their own kind, in compatible scopes) while the old one is still active, and, separately, items that say they amend another one ("ajusta", "corrige", "amends", "adjusts"). Laws and rules now also get similarity suggestions; for them the suggested command is `elo forget`, since they cannot be superseded. Nothing of this is applied by `--apply`. On the maintainer's store: 7 announced replacements (four laws among them) and 1 amendment.
+
 ## [0.3.8]
 
 ### Added

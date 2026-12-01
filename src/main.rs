@@ -899,6 +899,17 @@ fn run_stats(root: &Path, since: Option<i64>, by: By) -> Result<ExitCode, AppErr
             held
         )?;
     }
+    if let Some((opened, pointed)) = store.pointer_opens(since) {
+        writeln!(
+            out,
+            "pointers opened    {opened} of {pointed} ({})",
+            if pointed == 0 {
+                "n/a".to_string()
+            } else {
+                format!("{:.1}%", opened as f64 * 100.0 / pointed as f64)
+            }
+        )?;
+    }
     writeln!(out, "events             {}", st.events)?;
     writeln!(out, "items full         {}", st.full)?;
     writeln!(out, "items as pointer   {}", st.pointers)?;

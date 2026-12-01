@@ -812,3 +812,192 @@ fn review_revalidates_proposals_against_current_files_scopes_and_status() {
     assert_eq!(scope_r2, "global");
     assert_eq!(status(&store, "n1"), ("active".into(), None));
 }
+
+#[test]
+fn announced_replacements_and_amendments_are_reported_never_applied() {
+    let dir = TempDir::new().unwrap();
+    let mut store = Store::create(dir.path()).unwrap();
+    add(
+        &store,
+        "lei-velha",
+        "law",
+        "Revisor X valida sempre o código.",
+        100,
+    );
+    add(
+        &store,
+        "lei-registro",
+        "law",
+        "Registrar tudo no banco local.",
+        110,
+    );
+    add(
+        &store,
+        "nota-velha",
+        "note",
+        "Modo automatico ligado na janela.",
+        120,
+    );
+    // By quoted text of an older item, by id, and an amendment.
+    add(
+        &store,
+        "lei-nova",
+        "law",
+        "Dono: um revisor por rodada. Substitui 'Revisor X valida sempre' e o resto.",
+        200,
+    );
+    add(
+        &store,
+        "nota-nova",
+        "note",
+        "Sem modo automatico; substitui nota-velha.",
+        210,
+    );
+    add(
+        &store,
+        "lei-ajuste",
+        "law",
+        "Dono (ajusta lei-registro): conclusões vão sem a marca.",
+        220,
+    );
+    // A quote of a NEWER item is not a replacement of it.
+    add(
+        &store,
+        "lei-antiga-cita",
+        "law",
+        "Substitui 'um revisor por rodada'.",
+        50,
+    );
+    let now = now_seconds();
+    let p = plan(&store, now).unwrap();
+    assert_eq!(
+        p.replaced,
+        vec![
+            ("lei-velha".to_string(), "lei-nova".to_string()),
+            ("nota-velha".to_string(), "nota-nova".to_string()),
+        ]
+    );
+    assert_eq!(
+        p.amended,
+        vec![("lei-registro".to_string(), "lei-ajuste".to_string())]
+    );
+    let text = elo_ctx::maintain::report(&p, None);
+    assert!(text.contains("elo forget lei-velha"), "{text}");
+    assert!(
+        text.contains("elo supersede nota-velha nota-nova"),
+        "{text}"
+    );
+    assert!(text.contains("lei-ajuste amends lei-registro"), "{text}");
+    assert!(!text.contains("elo forget lei-registro"), "{text}");
+    apply(&mut store, &p, now).unwrap();
+    for id in ["lei-velha", "nota-velha", "lei-registro"] {
+        assert_eq!(status(&store, id).0, "active", "{id} is never touched");
+    }
+    // Once the old law is archived, it is no longer reported.
+    elo_ctx::write::forget(&mut store, "lei-velha").unwrap();
+    let p = plan(&store, now).unwrap();
+    assert!(!p.replaced.iter().any(|(old, _)| old == "lei-velha"));
+}
+
+#[test]
+fn similar_laws_are_suggested_with_forget() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::create(dir.path()).unwrap();
+    add(
+        &store,
+        "lei-8",
+        "law",
+        "Chamadas ao servidor externo limitadas a oito por minuto sempre",
+        100,
+    );
+    add(
+        &store,
+        "lei-8-lote",
+        "law",
+        "Chamadas ao servidor externo limitadas a oito por minuto apenas no lote",
+        200,
+    );
+    let p = plan(&store, now_seconds()).unwrap();
+    assert_eq!(p.similar.len(), 1, "{:?}", p.similar);
+    let text = elo_ctx::maintain::report(&p, None);
+    assert!(
+        text.contains("elo forget lei-8  (after reading lei-8-lote)"),
+        "{text}"
+    );
+}
+
+#[test]
+fn denied_newer_incompatible_and_emoji_announcements_are_safe() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::create(dir.path()).unwrap();
+    add(
+        &store,
+        "L1",
+        "law",
+        "Nunca publicar sem ordem do dono.",
+        100,
+    );
+    add(&store, "L2", "law", "Lei recente sobre revisão.", 300);
+    add(
+        &store,
+        "D1",
+        "decision",
+        "Decisão antiga sobre o prazo de entrega.",
+        100,
+    );
+    // Denied, newer target by id, other family, and an emoji right before the word.
+    add(
+        &store,
+        "N1",
+        "note",
+        "Não substitui L1; apenas comenta o prazo.",
+        200,
+    );
+    add(&store, "L3", "law", "Substitui L2 por engano.", 200);
+    add(&store, "N2", "note", "Substitui D1 e mais nada.", 200);
+    add(&store, "L4", "law", "🔥🔥ajusta L1: prazo novo.", 200);
+    add(&store, "L5", "law", "🔥substitui L1.", 210);
+    let p = plan(&store, now_seconds()).unwrap();
+    assert_eq!(
+        p.replaced,
+        vec![("L1".to_string(), "L5".to_string())],
+        "{:?}",
+        p.replaced
+    );
+    assert_eq!(
+        p.amended,
+        vec![("L1".to_string(), "L4".to_string())],
+        "{:?}",
+        p.amended
+    );
+}
+
+#[test]
+fn a_quoted_id_is_a_reference() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::create(dir.path()).unwrap();
+    add(
+        &store,
+        "prazo-antigo",
+        "decision",
+        "Prazo de trinta dias.",
+        100,
+    );
+    add(&store, "L1", "law", "Lei curta antiga.", 100);
+    add(
+        &store,
+        "prazo-novo",
+        "decision",
+        "Prazo de sete dias. Substitui \"prazo-antigo\".",
+        200,
+    );
+    add(&store, "L9", "law", "Substitui 'L1' de vez.", 200);
+    let p = plan(&store, now_seconds()).unwrap();
+    assert_eq!(
+        p.replaced,
+        vec![
+            ("L1".to_string(), "L9".to_string()),
+            ("prazo-antigo".to_string(), "prazo-novo".to_string()),
+        ]
+    );
+}

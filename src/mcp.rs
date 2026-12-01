@@ -145,7 +145,7 @@ fn tool_definitions() -> Vec<Value> {
     let strings = json!({"type":"array", "items":{"type":"string"}});
     vec![
         tool("elo_recall", "Search memories by text.", json!({"query":string,"limit":{"type":"integer","minimum":0,"default":10}}), &["query"]),
-        tool("elo_context", "Read the context of a scope or topic.", json!({"target":string}), &["target"]),
+        tool("elo_context", "Read the context of a scope or topic; ids shows exactly those items.", json!({"target":string,"ids":strings}), &["target"]),
         tool("elo_add", "Record an agent memory; laws require user authorship and are rejected. The text becomes both title and body.", json!({
             "text":string,
             "kind":{"type":"string","enum":crate::import::KINDS.iter().filter(|kind| **kind != "law").collect::<Vec<_>>(),"default":"note"},
@@ -234,13 +234,19 @@ fn call_tool(root: &Path, name: &str, args: &Value) -> Result<String, Box<dyn st
             let config = config(root)?;
             let store = context::open(root)?;
             let target = text("target");
+            let ids: Option<Vec<String>> = args["ids"].as_array().map(|values| {
+                values
+                    .iter()
+                    .filter_map(|value| value.as_str().map(str::to_owned))
+                    .collect()
+            });
             let outcome = context::collect(
                 &store,
                 &config,
                 &context::Request {
                     target,
                     words: &[],
-                    ids: None,
+                    ids: ids.as_deref(),
                     budget: config.workspace.budget_bytes,
                 },
             )?;

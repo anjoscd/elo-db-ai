@@ -27,6 +27,13 @@ pub struct Plan {
     /// (old, new, similarity): similar decisions/notes where the newer may replace the
     /// older. Suggestions only: never applied by `--apply`.
     pub similar: Vec<(String, String, f64)>,
+    /// (old, new): `new` says it replaces or adjusts `old` (by id, or by quoting its title
+    /// or text), yet `old` is still active. Reported only; laws included.
+    pub replaced: Vec<(String, String)>,
+    /// (old, new): `new` says it amends or corrects part of `old`; both stay active.
+    pub amended: Vec<(String, String)>,
+    /// Kind of every item named above, to print the right command.
+    pub kinds: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Default)]
@@ -76,6 +83,147 @@ fn similarity(
     a.intersection(b).count() as f64 / union as f64
 }
 
+/// Lowercase without accents, whitespace collapsed: "Substituí" -> "substitui".
+fn fold(text: &str) -> String {
+    use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
+    text.nfd()
+        .filter(|c| !is_combining_mark(*c))
+        .flat_map(char::to_lowercase)
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Words that announce a replacement in the item's own text.
+const REPLACES: &[&str] = &[
+    "substitui",
+    "substituiu",
+    "substituido",
+    "substituida",
+    "substituidos",
+    "substituidas",
+    "replaces",
+    "supersedes",
+    "revoga",
+    "revokes",
+];
+
+/// Words that announce a change to part of another item: both stay, the owner reads them.
+const AMENDS: &[&str] = &["ajusta", "corrige", "amends", "adjusts"];
+
+/// How far after the announcing word the reference must start, in characters.
+const REPLACES_WINDOW: usize = 120;
+
+/// Words that, just before the announcing word, deny it ("não substitui").
+const NEGATIONS: &[&str] = &["nao", "not", "never", "nunca", "nem", "doesn't"];
+
+/// Quoted passages of 6 to 160 characters in `text`, trailing dots removed.
+fn quoted(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut open: Option<usize> = None;
+    for (at, c) in text.char_indices() {
+        let quote = matches!(
+            c,
+            '\'' | '"' | '\u{2018}' | '\u{2019}' | '\u{201c}' | '\u{201d}'
+        );
+        if !quote {
+            continue;
+        }
+        match open {
+            None => open = Some(at + c.len_utf8()),
+            Some(start) => {
+                let inner = text[start..at].trim().trim_end_matches('.').trim();
+                let len = inner.chars().count();
+                if (6..=160).contains(&len) {
+                    out.push(inner.to_owned());
+                }
+                open = None;
+            }
+        }
+    }
+    out
+}
+
+/// A live item for announced-change matching.
+pub(crate) struct Live {
+    pub id: String,
+    pub folded_id: String,
+    pub kind: String,
+    pub scope: String,
+    pub title: String,
+    pub body: String,
+    pub updated: i64,
+}
+
+/// Same family: a law may replace a rule and the other way round; other kinds only
+/// their own kind. Scopes must match, or one of them is global.
+fn compatible(new: &Live, old: &Live) -> bool {
+    let family = |kind: &str| if kind == "rule" { "law" } else { kind }.to_owned();
+    family(&new.kind) == family(&old.kind)
+        && (new.scope == old.scope || new.scope == "global" || old.scope == "global")
+}
+
+/// Live items older than `new` (or as old) that `new`'s text says it replaces
+/// (`amends = false`) or amends (`amends = true`), by id or by a quoted passage of
+/// their title, id or text. A denied announcement ("não substitui") does not count.
+fn replaced_by(new: &Live, raw_body: &str, items: &[Live], amends: bool) -> Vec<String> {
+    let markers = if amends { AMENDS } else { REPLACES };
+    let text = fold(raw_body);
+    let tokens: Vec<(usize, &str)> = text
+        .split(' ')
+        .scan(0usize, |at, token| {
+            let start = *at;
+            *at += token.len() + 1;
+            Some((start, token))
+        })
+        .collect();
+    let mut found: Vec<String> = Vec::new();
+    for (n, (start, token)) in tokens.iter().enumerate() {
+        let word = token.trim_matches(|c: char| !c.is_alphanumeric());
+        if !markers.contains(&word) {
+            continue;
+        }
+        let denied = tokens[n.saturating_sub(2)..n].iter().any(|(_, before)| {
+            NEGATIONS.contains(&before.trim_matches(|c: char| !c.is_alphanumeric() && c != '\''))
+        });
+        if denied {
+            continue;
+        }
+        // The window starts after the whole token, so it is always a char boundary.
+        let after = &text[start + token.len()..];
+        let window: String = after.chars().take(REPLACES_WINDOW).collect();
+        let older =
+            |old: &&Live| old.id != new.id && old.updated <= new.updated && compatible(new, old);
+        for part in window.split(' ') {
+            let part = part.trim_matches(|c: char| {
+                ".,;:()[]'\"".contains(c)
+                    || matches!(c, '\u{2018}' | '\u{2019}' | '\u{201c}' | '\u{201d}')
+            });
+            for old in items.iter().filter(older) {
+                if old.folded_id == part {
+                    found.push(old.id.clone());
+                }
+            }
+        }
+        for passage in quoted(&window) {
+            for old in items.iter().filter(older) {
+                let in_title = old.title.contains(&passage)
+                    || old.folded_id == passage
+                    || old.folded_id.replace('-', " ").contains(&passage);
+                // A passage of the text must be long enough not to match anything.
+                let in_body = passage.chars().count() >= 12 && old.body.contains(&passage);
+                if in_title || in_body {
+                    found.push(old.id.clone());
+                }
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
 /// Minimum similarity for a suggestion.
 pub const SIMILAR_MIN: f64 = 0.28;
 
@@ -84,7 +232,7 @@ pub fn plan(store: &Store, now: i64) -> Result<Plan, MaintainError> {
     let mut plan = Plan::default();
     let mut groups: BTreeMap<(String, String, String), Vec<(i64, String)>> = BTreeMap::new();
     let mut stmt = store.conn.prepare(
-        "SELECT id, kind, scope, body, updated_at, expires_at FROM items WHERE status = 'active'",
+        "SELECT id, kind, scope, body, updated_at, expires_at, title FROM items WHERE status = 'active'",
     )?;
     let rows = stmt.query_map([], |r| {
         Ok((
@@ -94,8 +242,12 @@ pub fn plan(store: &Store, now: i64) -> Result<Plan, MaintainError> {
             r.get::<_, String>(3)?,
             r.get::<_, i64>(4)?,
             r.get::<_, Option<i64>>(5)?,
+            r.get::<_, String>(6)?,
         ))
     })?;
+    // Live items, for announced replacements and amendments.
+    let mut live: Vec<Live> = Vec::new();
+    let mut bodies: Vec<String> = Vec::new();
     let mut comparable: Vec<(
         String,
         String,
@@ -104,8 +256,23 @@ pub fn plan(store: &Store, now: i64) -> Result<Plan, MaintainError> {
         std::collections::BTreeSet<String>,
     )> = Vec::new();
     for row in rows {
-        let (id, kind, scope, body, updated, expires) = row?;
-        if matches!(kind.as_str(), "decision" | "note") && expires.is_none_or(|e| e > now) {
+        let (id, kind, scope, body, updated, expires, title) = row?;
+        plan.kinds.insert(id.clone(), kind.clone());
+        if expires.is_none_or(|e| e > now) {
+            live.push(Live {
+                id: id.clone(),
+                folded_id: fold(&id),
+                kind: kind.clone(),
+                scope: scope.clone(),
+                title: fold(&title),
+                body: fold(&body),
+                updated,
+            });
+            bodies.push(body.clone());
+        }
+        if matches!(kind.as_str(), "decision" | "note" | "law" | "rule")
+            && expires.is_none_or(|e| e > now)
+        {
             comparable.push((
                 id.clone(),
                 kind.clone(),
@@ -166,6 +333,24 @@ pub fn plan(store: &Store, now: i64) -> Result<Plan, MaintainError> {
     }
     plan.similar
         .sort_by(|x, y| y.2.total_cmp(&x.2).then_with(|| x.0.cmp(&y.0)));
+    for (new, body) in live.iter().zip(&bodies) {
+        for old in replaced_by(new, body, &live, false) {
+            plan.replaced.push((old, new.id.clone()));
+        }
+        for old in replaced_by(new, body, &live, true) {
+            plan.amended.push((old, new.id.clone()));
+        }
+    }
+    plan.replaced.sort();
+    plan.replaced.dedup();
+    plan.amended.sort();
+    plan.amended.dedup();
+    plan.amended.retain(|pair| !plan.replaced.contains(pair));
+    // An announced change is reported once, not again as a similarity guess.
+    let announced: std::collections::BTreeSet<(String, String)> =
+        plan.replaced.iter().chain(&plan.amended).cloned().collect();
+    plan.similar
+        .retain(|(old, new, _)| !announced.contains(&(old.clone(), new.clone())));
     plan.orphan_usage = store.conn.query_row(
         "SELECT COUNT(*) FROM auto_usage u WHERE NOT EXISTS (SELECT 1 FROM items i WHERE i.id = u.item_id)",
         [],
@@ -213,7 +398,17 @@ pub fn apply(store: &mut Store, plan: &Plan, now: i64) -> Result<Applied, Mainta
 }
 
 /// Human report of a plan (and of what was applied, when given).
+/// The command that retires `old` in favour of `new`: laws and rules cannot be
+/// superseded, so they are archived; decisions and notes keep the replacement chain.
+fn retire(old: &str, new: &str, kinds: &BTreeMap<String, String>) -> String {
+    match kinds.get(old).map(String::as_str) {
+        Some("law" | "rule" | "pitfall") => format!("elo forget {old}  (after reading {new})"),
+        _ => format!("elo supersede {old} {new}"),
+    }
+}
+
 pub fn report(plan: &Plan, applied: Option<&Applied>) -> String {
+    let kinds = &plan.kinds;
     let mut out = String::new();
     out.push_str(&format!(
         "duplicates to supersede: {}\n",
@@ -239,15 +434,37 @@ pub fn report(plan: &Plan, applied: Option<&Applied>) -> String {
         "automatic scoreboard: {} orphan rows, {} older than {} days\n",
         plan.orphan_usage, plan.old_usage, USAGE_RETENTION_DAYS
     ));
+    if !plan.replaced.is_empty() {
+        out.push_str(&format!(
+            "replacements announced but the old item is still active (nothing is applied automatically): {}\n",
+            plan.replaced.len()
+        ));
+        for (old, new) in &plan.replaced {
+            out.push_str(&format!(
+                "  {new} replaces {old} → {}\n",
+                retire(old, new, kinds)
+            ));
+        }
+    }
+    if !plan.amended.is_empty() {
+        out.push_str(&format!(
+            "amendments announced (both stay active; read them together and rewrite the old one if needed): {}\n",
+            plan.amended.len()
+        ));
+        for (old, new) in &plan.amended {
+            out.push_str(&format!("  {new} amends {old}\n"));
+        }
+    }
     if !plan.similar.is_empty() {
         out.push_str(&format!(
-            "suggestions (similar items; nothing is applied automatically, decide with elo supersede): {}\n",
+            "suggestions (similar items; nothing is applied automatically, decide by hand): {}\n",
             plan.similar.len()
         ));
         for (old, new, score) in plan.similar.iter().take(15) {
             out.push_str(&format!(
-                "  {:.0}%  elo supersede {old} {new}\n",
-                score * 100.0
+                "  {:.0}%  {}\n",
+                score * 100.0,
+                retire(old, new, kinds)
             ));
         }
     }

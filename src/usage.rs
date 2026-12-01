@@ -3,7 +3,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::Value;
 
 use crate::bench::fixture::Triggers;
@@ -110,6 +110,240 @@ fn shell_words(command: &str) -> Vec<String> {
         words.push(word);
     }
     words
+}
+
+/// Simple commands of a shell line: words split on unquoted whitespace, commands split on
+/// unquoted `;`, `&`, `|`, newlines, parentheses and backticks; an unquoted `#` at the
+/// start of a word comments out the rest of the line.
+fn simple_commands(command: &str) -> Vec<Vec<String>> {
+    let mut commands = Vec::new();
+    let mut words: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    let mut escaped = false;
+    let mut comment = false;
+    let mut quoted_word = false;
+    for c in command.chars() {
+        if comment {
+            if c == '\n' {
+                comment = false;
+                commands.push(std::mem::take(&mut words));
+            }
+            continue;
+        }
+        if escaped {
+            word.push(c);
+            escaped = false;
+            continue;
+        }
+        if c == '\\' && quote != Some('\'') {
+            escaped = true;
+            continue;
+        }
+        if quote == Some(c) {
+            quote = None;
+            continue;
+        }
+        if quote.is_none() && matches!(c, '\'' | '"') {
+            quote = Some(c);
+            quoted_word = true;
+            continue;
+        }
+        if quote.is_some() {
+            word.push(c);
+            continue;
+        }
+        if c == '#' && word.is_empty() && !quoted_word {
+            comment = true;
+            continue;
+        }
+        let separator = ";&|\n()`".contains(c);
+        if c.is_whitespace() || separator {
+            if !word.is_empty() || quoted_word {
+                words.push(std::mem::take(&mut word));
+            }
+            quoted_word = false;
+            if separator {
+                commands.push(std::mem::take(&mut words));
+            }
+        } else {
+            word.push(c);
+        }
+    }
+    if !word.is_empty() || quoted_word {
+        words.push(word);
+    }
+    commands.push(words);
+    commands.retain(|words| !words.is_empty());
+    commands
+}
+
+/// Most ids one open may name: a prompt points to at most three items.
+pub const MAX_OPENED: usize = 3;
+
+/// Item ids the agent asked to read in full with this tool call: `elo context ...
+/// --ids a,b` as the program of a simple shell command (not as text, a comment or an
+/// argument of another command), or the `elo_context` MCP tool with an `ids` list.
+/// `explain` and `recall` show no item text, so they are not an open. A call naming more
+/// than [`MAX_OPENED`] ids opens nothing. Whether the output really showed each item is
+/// checked by [`record_opens`].
+pub fn opened_ids(tool: &str, input: &Value) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    let list = |list: &str| -> Vec<String> {
+        list.split(',')
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .take(MAX_OPENED + 1)
+            .map(str::to_owned)
+            .collect()
+    };
+    let name = tool.rsplit("__").next().unwrap_or(tool);
+    if name == "elo_context" {
+        if let Value::Array(values) = &input["ids"] {
+            ids.extend(
+                values
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .take(MAX_OPENED + 1)
+                    .map(|id| id.trim().to_owned()),
+            );
+        }
+    } else if tool.eq_ignore_ascii_case("bash") {
+        for words in simple_commands(input["command"].as_str().unwrap_or_default()) {
+            let program = &words[0];
+            if !(program == "elo" || program.ends_with("/elo"))
+                || words.get(1).map(String::as_str) != Some("context")
+            {
+                continue;
+            }
+            for (n, word) in words.iter().enumerate().skip(2) {
+                if word == "--ids" {
+                    if let Some(next) = words.get(n + 1) {
+                        ids.extend(list(next));
+                    }
+                } else if let Some(rest) = word.strip_prefix("--ids=") {
+                    ids.extend(list(rest));
+                }
+            }
+        }
+    }
+    ids.retain(|id| !id.is_empty());
+    ids.sort();
+    ids.dedup();
+    if ids.len() > MAX_OPENED {
+        return Vec::new();
+    }
+    ids
+}
+
+/// All text of a tool response (strings anywhere in it), whitespace collapsed.
+pub fn response_text(response: Option<&Value>) -> String {
+    fn walk(value: &Value, out: &mut String) {
+        match value {
+            Value::String(text) => {
+                out.push_str(text);
+                out.push(' ');
+            }
+            Value::Array(values) => values.iter().for_each(|v| walk(v, out)),
+            Value::Object(map) => map.values().for_each(|v| walk(v, out)),
+            _ => {}
+        }
+    }
+    let mut out = String::new();
+    if let Some(response) = response {
+        walk(response, &mut out);
+    }
+    collapse(&out)
+}
+
+fn collapse(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Characters of an item's text the output must show for an open to count.
+pub const SHOWN_PREFIX: usize = 30;
+
+/// Events after a pointer during which opening it still counts as following it.
+pub const OPEN_WINDOW: u64 = 20;
+
+/// Optional table, created on first use, so the schema version does not change.
+pub const ACCESS_SQL: &str = "CREATE TABLE IF NOT EXISTS item_access (
+    session_id TEXT NOT NULL,
+    item_id TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (session_id, item_id)
+);
+CREATE INDEX IF NOT EXISTS item_access_item ON item_access(item_id);";
+
+/// Records that the agent opened items it had been pointed to shortly before in this
+/// session: once per session and item (a later open moves the time forward), only for
+/// items delivered as a pointer in the last [`OPEN_WINDOW`] events of the same session
+/// whose text (its first [`SHOWN_PREFIX`] characters) appears in `shown`, the tool output.
+/// Same opening, timeout and schema check as [`record`].
+pub fn record_opens(
+    root: &Path,
+    session: &str,
+    seq: u64,
+    ids: &[String],
+    shown: &str,
+) -> Result<usize, StoreError> {
+    if ids.is_empty() || shown.is_empty() {
+        return Ok(0);
+    }
+    let mut conn = Connection::open_with_flags(
+        root.join(DATA_DIR).join(DB_FILE),
+        OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )?;
+    conn.busy_timeout(Duration::from_millis(100))?;
+    let version: String = conn.query_row(
+        "SELECT value FROM meta WHERE key='schema_version'",
+        [],
+        |r| r.get(0),
+    )?;
+    if version != SCHEMA_VERSION.to_string() {
+        return Ok(0);
+    }
+    let seq = i64::try_from(seq).unwrap_or(i64::MAX);
+    let lower = seq.saturating_sub(i64::try_from(OPEN_WINDOW).unwrap_or(i64::MAX));
+    // Read first: no write transaction unless one of the ids was pointed to and shown.
+    let opened: Vec<String> = {
+        let mut query = conn.prepare(
+            "SELECT t.body FROM items t WHERE t.id = ?2 AND EXISTS (SELECT 1 FROM injections i
+             WHERE i.session_id = ?1 AND i.item_id = ?2 AND i.mode = 'pointer'
+             AND i.event_seq >= ?3 AND i.event_seq < ?4)",
+        )?;
+        let mut opened = Vec::new();
+        for id in ids {
+            let body: Option<String> = query
+                .query_row(rusqlite::params![session, id, lower, seq], |r| r.get(0))
+                .optional()?;
+            let Some(body) = body else { continue };
+            let text = collapse(&body);
+            let prefix: String = text.chars().take(SHOWN_PREFIX).collect();
+            if !prefix.is_empty() && shown.contains(&prefix) {
+                opened.push(id.clone());
+            }
+        }
+        opened
+    };
+    if opened.is_empty() {
+        return Ok(0);
+    }
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute_batch(ACCESS_SQL)?;
+    let mut written = 0usize;
+    {
+        let mut upsert = tx.prepare(
+            "INSERT INTO item_access(session_id, item_id, at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(session_id, item_id) DO UPDATE SET at = MAX(at, excluded.at)",
+        )?;
+        let now = now_seconds();
+        for id in &opened {
+            written += upsert.execute(rusqlite::params![session, id, now])?;
+        }
+    }
+    tx.commit()?;
+    Ok(written)
 }
 
 pub fn extract(root: &Path, cwd: &Path, tool: &str, input: &Value) -> Touches {
@@ -520,6 +754,57 @@ pub fn record_response(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn opened_ids_come_from_explicit_full_reads_only() {
+        use serde_json::json;
+        let bash = |command: &str| opened_ids("Bash", &json!({ "command": command }));
+        assert_eq!(bash("elo context global --ids b,a"), ["a", "b"]);
+        assert_eq!(
+            bash("cd ~/w && ~/.local/bin/elo context global --ids R2"),
+            ["R2"]
+        );
+        assert_eq!(bash("elo context global --ids=c"), ["c"]);
+        assert_eq!(
+            bash("elo context global && elo context global --ids d"),
+            ["d"]
+        );
+        assert_eq!(bash("elo context global --ids a,b,c"), ["a", "b", "c"]);
+        for command in [
+            "elo explain R1",
+            "echo elo context global --ids R1",
+            "# elo context global --ids R1",
+            "true # elo context global --ids R1",
+            "elo context global && echo --ids R1",
+            "printf 'elo context global --ids R1'",
+            "elo recall R1",
+            "elo context global",
+            "elo context global --ids a,b,c,d",
+        ] {
+            assert!(bash(command).is_empty(), "{command}");
+        }
+        let mcp = |tool: &str, input: serde_json::Value| opened_ids(tool, &input);
+        assert_eq!(
+            mcp(
+                "mcp__elo__elo_context",
+                json!({"target": "global", "ids": ["R4"]})
+            ),
+            ["R4"]
+        );
+        assert!(mcp(
+            "mcp__elo__elo_context",
+            json!({"target": "global", "ids": "R4"})
+        )
+        .is_empty());
+        assert!(mcp("mcp__elo__elo_explain", json!({"id": "R3"})).is_empty());
+        assert!(mcp("mcp__elo__elo_recall", json!({"query": "R3"})).is_empty());
+        let text = response_text(Some(&json!({"stdout": "a\n  b", "n": 1, "list": ["c"]})));
+        assert!(
+            text.contains("a b") && text.contains('c') && !text.contains('1'),
+            "{text}"
+        );
+        assert_eq!(response_text(None), "");
+    }
+
     use super::*;
 
     #[test]

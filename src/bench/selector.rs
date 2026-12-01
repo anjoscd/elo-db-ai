@@ -116,7 +116,7 @@ pub fn render(fx: &Fixture, ev: &Event, selection: &Selection) -> String {
     {
         return String::new();
     }
-    let content = render_content(fx, selection);
+    let content = render_content(fx, selection, ev.allowed_scopes.is_empty());
     let nonce = nonce(fx, ev);
     let mut used = 0;
     loop {
@@ -130,7 +130,9 @@ pub fn render(fx: &Fixture, ev: &Event, selection: &Selection) -> String {
 }
 
 /// Rendered payload bytes, including grouped pointers and omission notices.
-pub(crate) fn render_content(fx: &Fixture, selection: &Selection) -> String {
+/// `real` is real use: pointer lines name their ids, so opening one is attributable.
+/// Benchmark mode keeps the legacy bytes.
+pub(crate) fn render_content(fx: &Fixture, selection: &Selection, real: bool) -> String {
     let mut content = String::new();
     for id in &selection.full_ids {
         if let Some(item) = fx.items.iter().find(|item| &item.id == id) {
@@ -147,22 +149,32 @@ pub(crate) fn render_content(fx: &Fixture, selection: &Selection) -> String {
             ));
         }
     }
-    let mut groups: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let mut groups: BTreeMap<&str, Vec<(String, String)>> = BTreeMap::new();
     for id in &selection.pointer_ids {
         if let Some(item) = fx.items.iter().find(|item| &item.id == id) {
-            groups.entry(&item.scope).or_default().push(format!(
-                "{}: {}",
+            groups.entry(&item.scope).or_default().push((
                 inline(id),
-                inline(&item.title.chars().take(80).collect::<String>())
+                format!(
+                    "{}: {}",
+                    inline(id),
+                    inline(&item.title.chars().take(80).collect::<String>())
+                ),
             ));
         }
     }
-    for (scope, ids) in groups {
+    for (scope, entries) in groups {
         let scope = inline(scope);
+        let listed: Vec<&str> = entries.iter().map(|(_, line)| line.as_str()).collect();
+        let open = if real {
+            let ids: Vec<&str> = entries.iter().map(|(id, _)| id.as_str()).collect();
+            format!(" --ids {}", ids.join(","))
+        } else {
+            String::new()
+        };
         content.push_str(&format!(
-            "+{} more on {scope} ({}) → elo context {scope}\n",
-            ids.len(),
-            ids.join(", ")
+            "+{} more on {scope} ({}) → elo context {scope}{open}\n",
+            entries.len(),
+            listed.join(", ")
         ));
     }
     for (count, keyword) in &selection.omitted_notes {

@@ -754,7 +754,8 @@ impl UsageWindow {
 /// and other origins leave it empty.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Candidacy {
-    /// Distinct sessions with usage evidence (automatic or an agent `used` report) plus
+    /// Distinct sessions with usage evidence (automatic, an agent `used` report, or an
+    /// opened pointer unless the owner rated the item `bad`) plus
     /// owner `good` ratings, counted after the latest owner `bad`: owner ratings by their
     /// order of recording, other evidence only from a later second (a signal in the same
     /// second as the `bad` does not count).
@@ -791,6 +792,7 @@ const CANDIDACY_SQL: &str = "WITH cand AS (
         UNION
         SELECT c.id, a.session_id FROM cand c
         CROSS JOIN agent_feedback a ON a.item_id = c.id AND a.verdict = 'used' AND a.at > c.since
+        {ACCESS}
     ),
     trials AS (
         SELECT DISTINCT i.item_id AS id, i.session_id FROM injections i
@@ -807,13 +809,70 @@ const CANDIDACY_SQL: &str = "WITH cand AS (
     FROM cand c";
 
 impl Store {
+    /// Pointers the agent opened, against distinct (session, item) pointer deliveries,
+    /// since `since`. None until the optional `item_access` table exists.
+    pub fn pointer_opens(&self, since: Option<i64>) -> Option<(u64, u64)> {
+        let since = since.unwrap_or(0);
+        let query = || -> rusqlite::Result<(u64, u64)> {
+            let exists: bool = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'item_access')",
+                [],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            // Same cohort for both: pointers delivered since `since`; an open counts when it
+            // came after one of those deliveries.
+            let opened = self.conn.query_row(
+                "SELECT COUNT(*) FROM item_access x WHERE EXISTS (SELECT 1 FROM injections i
+                 WHERE i.session_id = x.session_id AND i.item_id = x.item_id
+                 AND i.mode = 'pointer' AND i.at >= ?1 AND x.at >= i.at)",
+                [since],
+                |row| row.get(0),
+            )?;
+            let pointed = self.conn.query_row(
+                "SELECT COUNT(*) FROM (SELECT DISTINCT session_id, item_id FROM injections
+                 WHERE mode = 'pointer' AND at >= ?1)",
+                [since],
+                |row| row.get(0),
+            )?;
+            Ok((opened, pointed))
+        };
+        query().ok()
+    }
+}
+
+/// Opened pointers (`item_access`, an optional table) count as usage once it exists,
+/// except for an item the owner rated `bad`: opening it is not enough to undo that.
+fn candidacy_sql(conn: &rusqlite::Connection) -> String {
+    let access = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'item_access')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap_or(false);
+    CANDIDACY_SQL.replace(
+        "{ACCESS}",
+        if access {
+            "UNION SELECT c.id, x.session_id FROM cand c
+             CROSS JOIN item_access x ON x.item_id = c.id AND x.at > c.since
+             WHERE NOT c.contradicted"
+        } else {
+            ""
+        },
+    )
+}
+
+impl Store {
     /// Candidacy of every active agent-written item, in one query. Unused trials are
     /// counted over the last `days` days, so a held-back candidate is tried again once
     /// its failed trials age out; confirmations and contradictions never expire.
     /// Old or incomplete schemas leave every item without candidacy.
     pub fn candidacies(&self, now: i64, days: u32) -> BTreeMap<String, Candidacy> {
         let query = || -> rusqlite::Result<BTreeMap<String, Candidacy>> {
-            let mut statement = self.conn.prepare(CANDIDACY_SQL)?;
+            let mut statement = self.conn.prepare(&candidacy_sql(&self.conn))?;
             let rows = statement
                 .query_map(
                     rusqlite::params![now.saturating_sub(i64::from(days) * 86400), now],
@@ -1034,19 +1093,33 @@ fn a_candidate_held_back_for_disuse_is_tried_again_once_its_trials_age_out() {
 fn candidacy_plan_reads_usage_by_item() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::create_at(&dir.path().join("elo.db")).unwrap();
-    let plan: Vec<String> = store
-        .conn
-        .prepare(&format!("EXPLAIN QUERY PLAN {CANDIDACY_SQL}"))
-        .unwrap()
-        .query_map(rusqlite::params![0, 1], |r| r.get::<_, String>(3))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
-    let plan = plan.join("\n");
+    let plan_of = |store: &Store| -> String {
+        store
+            .conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {}",
+                candidacy_sql(&store.conn)
+            ))
+            .unwrap()
+            .query_map(rusqlite::params![0, 1], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let plan = plan_of(&store);
     assert!(!plan.contains("SCAN u"), "{plan}");
     assert!(!plan.contains("SCAN a"), "{plan}");
     assert!(plan.contains("auto_usage_item"), "{plan}");
     assert!(plan.contains("agent_feedback_item"), "{plan}");
+    assert!(
+        !plan.contains("item_access"),
+        "absent table is not queried: {plan}"
+    );
+    store.conn.execute_batch(crate::usage::ACCESS_SQL).unwrap();
+    let plan = plan_of(&store);
+    assert!(!plan.contains("SCAN x"), "{plan}");
+    assert!(plan.contains("item_access_item"), "{plan}");
 }
 
 #[test]

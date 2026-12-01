@@ -584,7 +584,8 @@ fn limit_notes(
     };
     let fits = |notes: &Selection| {
         (fx.config.workspace.notes_budget_bytes == 0
-            || render_content(fx, notes).len() as u64 <= fx.config.workspace.notes_budget_bytes)
+            || render_content(fx, notes, ev.allowed_scopes.is_empty()).len() as u64
+                <= fx.config.workspace.notes_budget_bytes)
             && render(fx, ev, &combined(notes)).len() as u64 <= fx.config.workspace.budget_bytes
     };
     let mut demoted: BTreeSet<String> = BTreeSet::new();

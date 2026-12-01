@@ -28,6 +28,8 @@ struct HookInput {
     #[serde(default)]
     tool_name: String,
     #[serde(default)]
+    tool_response: Option<serde_json::Value>,
+    #[serde(default)]
     defer_prompt: bool,
     #[serde(default)]
     suppress_pre_context: bool,
@@ -506,6 +508,19 @@ fn run(root: &Path, event_name: &str, input: &HookInput) -> Result<Option<String
             crate::usage::DEFAULT_WINDOW,
             &touches,
         );
+        // Opening a pointer is usage evidence for that item.
+        let opened = crate::usage::opened_ids(
+            &input.tool_name,
+            input
+                .tool_input
+                .as_ref()
+                .unwrap_or(&serde_json::Value::Null),
+        );
+        if !opened.is_empty() {
+            let shown = crate::usage::response_text(input.tool_response.as_ref());
+            let _ =
+                crate::usage::record_opens(root, &input.session_id, session.seq, &opened, &shown);
+        }
     }
     // The event keeps its old meaning: only the file the tool names (file_path).
     // The full list of touched paths serves only the automatic usefulness signal above.
