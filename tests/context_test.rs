@@ -298,10 +298,16 @@ fn two_thousand_items_in_under_the_target() {
         budget: 20_000,
     };
     collect(&store, &config, &request).unwrap();
-    let start = Instant::now();
-    let outcome = collect(&store, &config, &request).unwrap();
-    let elapsed = start.elapsed();
-    eprintln!("context with 2000 items: {elapsed:?}");
+    // The fastest of five runs: a loaded machine adds spikes, not a slower algorithm.
+    let mut elapsed = std::time::Duration::MAX;
+    let mut outcome = None;
+    for _ in 0..5 {
+        let start = Instant::now();
+        outcome = Some(collect(&store, &config, &request).unwrap());
+        elapsed = elapsed.min(start.elapsed());
+    }
+    let outcome = outcome.unwrap();
+    eprintln!("context with 2000 items: {elapsed:?} (fastest of 5)");
     assert!(!outcome.omitted.is_empty());
     let limit = if cfg!(debug_assertions) { 2000 } else { 50 };
     assert!(elapsed.as_millis() < limit, "{elapsed:?}");

@@ -14,7 +14,7 @@ A local context and memory engine for coding agents, written in Rust. Works with
 |---|---|
 | Engine | Rust (single static binary, no runtime) |
 | Memory | SQLite with FTS5 full-text search |
-| Code map | tree-sitter (JavaScript/TypeScript callers, callees, imports) |
+| Code map | tree-sitter (JavaScript/TypeScript and Rust callers, callees, imports; impact of a git diff) |
 | Integration | MCP server (stdio) + hook adapters for Claude Code, Codex, Gemini CLI, Cursor, GitHub Copilot |
 | Optional | static local embeddings (model2vec format), off by default |
 
@@ -38,7 +38,7 @@ Coding agents lose rules and decisions between conversations. Loading every memo
 - **Prompt context:** selects current items using scope, triggers and scores, with byte budgets, layer quotas, session deduplication and pointers to additional context. Notes and decisions have separate limits and default to pointers unless stronger signals justify their full text.
 - **Hooks at the point of work:** delivers prompt context, a session-start work summary and file-anchored rules before tool calls. Configurable guards can record matches or request confirmation/block a tool call.
 - **Local usefulness scoreboard:** records deliveries, bytes, automatic evidence from subsequent tool inputs and responses, and agent reports of used or ignored items. Owner ratings are legacy records, not the usefulness measure. This is a usage signal, not proof that a rule was followed or a task succeeded.
-- **Code map:** incrementally indexes JavaScript and TypeScript (`.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`) with tree-sitter. Tracks entities, imports, calls, JSX rendering, callbacks and re-exports; queries callers, callees, importers and transitive impact. Reference reports distinguish resolved and unresolved results and report stale files.
+- **Code map:** incrementally indexes JavaScript and TypeScript (`.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`) with tree-sitter. Tracks entities, imports, calls, JSX rendering, callbacks and re-exports; queries callers, callees, importers and transitive impact. Reference reports distinguish resolved and unresolved results and report stale files. Rust (`.rs`) is indexed too: functions, methods of `impl` and `trait` blocks (declarations included), types, calls, `use` paths and `mod` declarations. A call is linked only when the language makes the target certain, inside the same cargo target (the library with the main binary, each `src/bin/x`, `tests/x`, `examples/x`, `benches/x`): `f()` to a top-level function of the same file, one a `use` names or one a glob `use` brings in, unless a parameter or any local binding named `f` hides it (`let`, closures, `for`, `if let`, `while let`, `match`); `module::f()` when every module step exists and is declared with `mod` by its parent (`crate::`, `self::`, `super::`, the package name, a child module or a module brought in by `use`; `crate::` starts at the crate root whose `mod` tree holds the file, and is unknown when both `lib.rs` and `main.rs` hold it); a file no `mod` declares is not compiled and gets no edges; `Type::m()` when the type itself is found (in the same file, through a `use`, aliases included, or at its module path) and is defined once in its target with one method of that name there; `Self::m()` and `self.m()` likewise for the type of the enclosing `impl`. `value.m()` is never linked, since the receiver's type is unknown. Everything else is listed as unresolved, never guessed. `elo map diff [--base REV] [--depth N] [--json]` lists the functions, methods and types a git diff touches (changed, added or removed) and who calls them, for review requests; run it inside the repository, a linked worktree included (its main checkout's map is used).
 - **Work board:** tracks projects, tasks, dependencies, milestones and handoffs between conversations. Inactive open work can appear as deferred.
 - **Recipes and maintenance:** stores reusable procedures as triggered notes; proposes memory consolidation and applies supported changes with a backup.
 - **Evaluation:** runs a labelled local benchmark and replays local prompt logs with aggregate output.
@@ -240,6 +240,7 @@ elo map query --calls authenticate
 elo map query --callees authenticate
 elo map query --imports src/auth.ts
 elo map query --impact authenticate --depth 3 --json
+elo map diff --base main
 ```
 
 Sync skips build and cache folders (`node_modules`, `target`, `dist`, ...), hidden folders (except `.storybook`, `.vitepress`, `.vuepress`, `.docusaurus`, `.github`) and linked git worktrees (a `.git` file pointing into `.git/worktrees/`), since they are copies of code indexed elsewhere; submodules are indexed. Name a skipped folder with `--target` to index it: it stays in the map on later full syncs and the hook keeps it fresh. Use `elo map sync --target src` to index a subtree. Queries read the existing index; rerun sync to refresh stale files. Resolution is static and may leave dynamic references unresolved.

@@ -56,6 +56,8 @@ pub struct Local {
 
 #[derive(Debug, Default)]
 pub struct Extracted {
+    /// (entity id, first line, last line) of every entity but the file.
+    pub spans: Vec<(String, u32, u32)>,
     pub locals: Vec<Local>,
     pub entities: Vec<Entity>,
     pub calls: Vec<RawCall>,
@@ -65,15 +67,15 @@ pub struct Extracted {
 
 /// Entity that encloses the code being walked.
 #[derive(Clone)]
-struct Ctx {
-    name: String,
-    id: String,
+pub(super) struct Ctx {
+    pub(super) name: String,
+    pub(super) id: String,
 }
 
 pub fn is_supported(path: &str) -> bool {
     matches!(
         ext(path).as_deref(),
-        Some("ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs")
+        Some("ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "rs")
     )
 }
 
@@ -90,6 +92,7 @@ fn language_for(name: &str) -> Option<Language> {
         "ts" | "mts" | "cts" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
         "tsx" => tree_sitter_typescript::LANGUAGE_TSX.into(),
         "js" | "mjs" | "cjs" | "jsx" => tree_sitter_javascript::LANGUAGE.into(),
+        "rs" => tree_sitter_rust::LANGUAGE.into(),
         _ => return None,
     })
 }
@@ -112,15 +115,23 @@ pub fn parse(path: &str, source: &str) -> Option<Extracted> {
         container: None,
         parent_id: None,
     });
-    walk(src, path, tree.root_node(), None, None, &mut out);
+    if ext(path).as_deref() == Some("rs") {
+        let file = Ctx {
+            name: out.entities[0].name.clone(),
+            id: out.entities[0].id.clone(),
+        };
+        super::rust::walk(src, path, tree.root_node(), &file, None, None, &mut out);
+    } else {
+        walk(src, path, tree.root_node(), None, None, &mut out);
+    }
     Some(out)
 }
 
-fn text<'a>(src: &'a [u8], node: Node<'_>) -> &'a str {
+pub(super) fn text<'a>(src: &'a [u8], node: Node<'_>) -> &'a str {
     node.utf8_text(src).unwrap_or("")
 }
 
-fn line_of(node: Node<'_>) -> u32 {
+pub(super) fn line_of(node: Node<'_>) -> u32 {
     node.start_position().row as u32 + 1
 }
 
@@ -164,7 +175,13 @@ fn fn_kind(_src: &[u8], node: Node<'_>, name: &str) -> Kind {
     Kind::Function
 }
 
-fn entity_id(path: &str, kind: Kind, container: Option<&str>, name: &str, pos: usize) -> String {
+pub(super) fn entity_id(
+    path: &str,
+    kind: Kind,
+    container: Option<&str>,
+    name: &str,
+    pos: usize,
+) -> String {
     let mut hasher = Sha256::new();
     for part in [path, kind.as_str(), container.unwrap_or(""), name] {
         hasher.update(part.as_bytes());
@@ -180,7 +197,7 @@ fn entity_id(path: &str, kind: Kind, container: Option<&str>, name: &str, pos: u
     out
 }
 
-fn push(
+pub(super) fn push(
     out: &mut Extracted,
     path: &str,
     kind: Kind,
@@ -195,6 +212,11 @@ fn push(
         name.to_string()
     };
     let id = entity_id(path, kind, container_name, name, node.start_byte());
+    out.spans.push((
+        id.clone(),
+        line_of(node),
+        node.end_position().row as u32 + 1,
+    ));
     out.entities.push(Entity {
         id: id.clone(),
         kind,
@@ -263,7 +285,7 @@ fn callee_line(callee: Node<'_>, call: Node<'_>) -> u32 {
     line_of(call)
 }
 
-fn record(
+pub(super) fn record(
     out: &mut Extracted,
     name: String,
     shape: &'static str,

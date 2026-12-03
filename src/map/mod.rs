@@ -1,9 +1,11 @@
 //! Code map base: entities, store and queries (SPEC §7, part 1).
 
+pub mod diff;
 pub mod extract;
 pub mod query;
 pub mod refs;
 pub mod resolve;
+mod rust;
 pub mod store;
 
 use std::path::Path;

@@ -365,6 +365,71 @@ pub fn calls(root: &Path, name: &str) -> Result<RefReport, MapError> {
     finish(root, &store, report)
 }
 
+/// Callers of each `(name, file, container)` entity, up to `depth` levels (each level
+/// follows the exact entity ids of the one before), opening the map once and without the
+/// unresolved listing (for `elo map diff`).
+pub fn callers_of(
+    root: &Path,
+    wanted: &[(String, String, Option<String>)],
+    depth: usize,
+) -> Result<Vec<(Hit, bool)>, MapError> {
+    let store = MapStore::open_read(root)?;
+    let mut db = Db {
+        conn: store.db(),
+        cache: HashMap::new(),
+    };
+    let mut frontier: Vec<(String, String, String)> = Vec::new();
+    {
+        let mut stmt = db
+            .conn
+            .prepare("SELECT id FROM entities WHERE name = ?1 AND file = ?2 AND container IS ?3")?;
+        for (name, file, container) in wanted {
+            let ids = stmt.query_map(params![name, file, container], |row| {
+                row.get::<_, String>(0)
+            })?;
+            for id in ids {
+                frontier.push((id?, name.clone(), file.clone()));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    // The wanted entities themselves: a hit from one of them is inside the change.
+    let wanted_ids: HashSet<String> = frontier.iter().map(|(id, _, _)| id.clone()).collect();
+    let mut visited: HashSet<String> = wanted_ids.clone();
+    let mut seen = HashSet::new();
+    for level in 1..=depth.max(1) {
+        let mut next = Vec::new();
+        for (id, name, file) in &frontier {
+            for (edge, src_id, src_file, line) in edges_into(db.conn, id, &CALL_KINDS)? {
+                if !seen.insert((src_id.clone(), line, id.clone())) {
+                    continue;
+                }
+                let Some(src) = db.ent(&src_id)? else {
+                    continue;
+                };
+                out.push((
+                    Hit {
+                        level,
+                        file: src_file.clone(),
+                        line,
+                        edge,
+                        who: db.label(&src)?,
+                        who_kind: src.kind.as_str().to_string(),
+                        to: Some(name.clone()),
+                        to_file: Some(file.clone()),
+                    },
+                    wanted_ids.contains(&src_id),
+                ));
+                if visited.insert(src_id.clone()) {
+                    next.push((src_id, src.name.clone(), src_file));
+                }
+            }
+        }
+        frontier = next;
+    }
+    Ok(out)
+}
+
 fn symbol_of(name: &str) -> &str {
     let symbol = match name.rsplit_once(':') {
         Some((file, symbol)) if !file.is_empty() && !symbol.is_empty() => symbol,

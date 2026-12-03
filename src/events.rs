@@ -11,8 +11,6 @@ use serde_json::Value;
 
 use crate::store::DATA_DIR;
 
-const CODE_EXTENSIONS: [&str; 6] = ["ts", "tsx", "js", "jsx", "mjs", "cjs"];
-
 fn input(stdin: &str) -> Option<Value> {
     serde_json::from_str(stdin).ok()
 }
@@ -31,10 +29,9 @@ fn event_paths(v: &Value, cwd: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// The same rule as the map's extractor, so an edit to any indexed language reaches it.
 fn is_code(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| CODE_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+    crate::map::extract::is_supported(&path.to_string_lossy())
 }
 
 /// `elo hook file-changed`: re-syncs the folders of changed code files when a map exists.

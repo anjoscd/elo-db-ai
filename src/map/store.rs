@@ -12,7 +12,8 @@ use super::extract;
 use super::resolve;
 use super::{Entity, Kind, MapError, SyncReport};
 
-const SCHEMA_VERSION: i64 = 3;
+/// v4: Rust files (entities, calls, `use`, locals) join the map; older maps are rebuilt.
+const SCHEMA_VERSION: i64 = 4;
 
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -351,6 +352,12 @@ impl MapStore {
         let store = Self { conn };
         let tx = store.conn.unchecked_transaction()?;
         if let Some((metadata, source)) = source {
+            let existed: bool = store.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM files WHERE path = ?1)",
+                params![rel],
+                |row| row.get(0),
+            )?;
+            let old_mods = store.module_decls(&rel)?;
             store.reindex(
                 &rel,
                 mtime_nanos(&metadata),
@@ -358,6 +365,7 @@ impl MapStore {
                 &hash_of(source.as_bytes()),
                 &source,
             )?;
+            let rust_modules_changed = !existed || store.module_decls(&rel)? != old_mods;
             resolve::run(
                 &store.conn,
                 &root,
@@ -368,10 +376,42 @@ impl MapStore {
                     export_names: vec![],
                     membership_changed: false,
                     everything: false,
+                    from_hook: true,
+                    rust_modules_changed,
                 },
             )?;
         } else {
+            // A deleted file: what pointed into it (imports and calls, taken before its
+            // edges go), and for Rust its whole package (which files are compiled may
+            // change), resolve again. A file the map never had changes nothing.
+            let existed: bool = store.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM files WHERE path = ?1)",
+                params![rel],
+                |row| row.get(0),
+            )?;
+            if !existed {
+                return Ok(());
+            }
+            let gone = std::slice::from_ref(&rel);
+            let mut dependents = resolve::dependents_of(&store.conn, gone)?;
+            dependents.extend(resolve::pointing_into(&store.conn, gone)?);
             store.forget(&rel)?;
+            resolve::run(
+                &store.conn,
+                &root,
+                &resolve::Plan {
+                    changed: vec![],
+                    removed: vec![rel],
+                    dependents,
+                    export_names: vec![],
+                    // Losing a file makes no missing module exist: what pointed into it is
+                    // in `dependents` already.
+                    membership_changed: false,
+                    everything: false,
+                    from_hook: true,
+                    rust_modules_changed: true,
+                },
+            )?;
         }
         tx.commit()?;
         Ok(())
@@ -394,7 +434,9 @@ impl MapStore {
         let mut changed: Vec<String> = Vec::new();
         let mut export_names: HashSet<String> = HashSet::new();
         let mut membership_changed = false;
+        let mut rust_modules_changed = false;
         let mut configs: Vec<(String, String)> = Vec::new();
+        let mut manifests: Vec<(String, String)> = Vec::new();
         let mut unreadable: Vec<String> = Vec::new();
         let mut visited: HashSet<PathBuf> = HashSet::new();
         let now = now_nanos();
@@ -446,6 +488,13 @@ impl MapStore {
                     continue;
                 }
                 if !metadata.is_file() {
+                    continue;
+                }
+                if entry.file_name() == "Cargo.toml" && metadata.len() <= MAX_FILE_BYTES {
+                    if let Ok(text) = fs::read_to_string(&path) {
+                        let name = resolve::cargo_package_name(&text).unwrap_or_default();
+                        manifests.push((relative(&root, &path), name));
+                    }
                     continue;
                 }
                 if resolve::is_config_name(&entry.file_name().to_string_lossy()) {
@@ -500,7 +549,11 @@ impl MapStore {
                     membership_changed = true;
                 }
                 let old_exports = self.export_names(&rel)?;
+                let old_mods = self.module_decls(&rel)?;
                 self.reindex(&rel, mtime, size, &hash, &source)?;
+                if self.module_decls(&rel)? != old_mods {
+                    rust_modules_changed = true;
+                }
                 let new_exports = self.export_names(&rel)?;
                 export_names.extend(old_exports.symmetric_difference(&new_exports).cloned());
                 changed.push(rel);
@@ -518,7 +571,8 @@ impl MapStore {
             .collect();
         removed.sort();
         let touched: Vec<String> = changed.iter().chain(removed.iter()).cloned().collect();
-        let dependents = resolve::dependents_of(&self.conn, &touched)?;
+        let mut dependents = resolve::dependents_of(&self.conn, &touched)?;
+        dependents.extend(resolve::pointing_into(&self.conn, &removed)?);
         for path in &removed {
             export_names.extend(self.export_names(path)?);
             self.forget(path)?;
@@ -526,6 +580,34 @@ impl MapStore {
             report.removed += 1;
         }
         let configs_changed = self.record_configs(&scope, &configs)?;
+        // A package renamed in its Cargo.toml changes what `use <package>::...` means:
+        // its Rust files resolve again.
+        for (manifest, name) in &manifests {
+            let key = format!("cargo:{manifest}");
+            let before: Option<String> = self
+                .conn
+                .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
+                    r.get(0)
+                })
+                .ok();
+            if before.as_deref() != Some(name.as_str()) {
+                self.conn.execute(
+                    "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2",
+                    params![key, name],
+                )?;
+                if before.is_some() {
+                    let package = manifest.trim_end_matches("Cargo.toml");
+                    for path in prior.keys().chain(seen.iter()) {
+                        if path.starts_with(package)
+                            && path.ends_with(".rs")
+                            && !changed.contains(path)
+                        {
+                            changed.push(path.clone());
+                        }
+                    }
+                }
+            }
+        }
         let plan = resolve::Plan {
             changed,
             removed,
@@ -533,6 +615,8 @@ impl MapStore {
             export_names: export_names.into_iter().collect(),
             membership_changed,
             everything: configs_changed,
+            from_hook: false,
+            rust_modules_changed,
         };
         report.resolved = resolve::run(&self.conn, &root, &plan)?;
         tx.commit()?;
@@ -600,6 +684,76 @@ impl MapStore {
             }
         }
         Ok(changed)
+    }
+
+    /// What a Rust file contributes to resolution elsewhere: its top-level `mod x;`
+    /// declarations and the (kind, name, container) of its entities. When this changes,
+    /// calls in other files may resolve differently (a new or vanished `Foo` makes another
+    /// one ambiguous or certain), so the package resolves again; edits that only move or
+    /// change bodies keep it equal.
+    fn module_decls(&self, rel: &str) -> Result<Vec<String>, MapError> {
+        if !rel.ends_with(".rs") {
+            return Ok(Vec::new());
+        }
+        // A list, not a set: two `#[cfg]` twins named alike count twice.
+        let mut out = Vec::new();
+        // Every `mod` and glob `use`, and the named `use`s an `impl` path goes through:
+        // they decide which type a method belongs to. Adding an ordinary import is not
+        // structural.
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT name FROM raw_locals WHERE file = ?1 AND name LIKE '#impl:%'",
+        )?;
+        let mut impl_heads: HashSet<String> = HashSet::new();
+        for row in stmt.query_map(params![rel], |row| row.get::<_, String>(0))? {
+            let path = row?;
+            let head = path["#impl:".len()..]
+                .split('|')
+                .next()
+                .unwrap_or_default()
+                .split("::")
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            impl_heads.insert(head);
+        }
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT kind, local, imported FROM raw_bindings WHERE file = ?1")?;
+        let rows = stmt.query_map(params![rel], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (kind, local, imported) = row?;
+            if kind != "named" || impl_heads.contains(&local) {
+                out.push(format!("{kind} {local} = {imported}"));
+            }
+        }
+        // Each entity with the `impl` path of its block (methods) and the inline `mod` it
+        // sits in, kept together.
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT e.kind, e.name, COALESCE(e.container, '') || COALESCE(' ' || l.name, '') \
+             || CASE WHEN instr(e.parent_id, '#mod:') > 0 \
+             THEN ' in ' || substr(e.parent_id, instr(e.parent_id, '#mod:')) ELSE '' END \
+             FROM entities e LEFT JOIN raw_locals l ON l.file = e.file AND l.scope_id = e.id \
+             AND l.name LIKE '#impl:%' WHERE e.file = ?1",
+        )?;
+        let rows = stmt.query_map(params![rel], |row| {
+            Ok(format!(
+                "{} {} in {}",
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?
+            ))
+        })?;
+        for row in rows {
+            out.push(row?);
+        }
+        out.sort();
+        Ok(out)
     }
 
     fn reindex(

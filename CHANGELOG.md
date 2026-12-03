@@ -4,6 +4,15 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+## [0.3.11]
+
+### Added
+
+- The code map indexes Rust: functions, methods of `impl` and `trait` blocks (declarations included), types, calls, `use` paths and `mod` declarations. Calls are linked only when the language makes the target certain, per cargo target: same-file functions, `use` (named or glob), existing module paths, and methods of a type defined once in the target; parameters and locals shadow functions, and `value.m()` is never linked. A structural change (top-level `mod` declarations, an item added, removed or renamed, a Rust file added or removed) re-resolves the package (the hook skips packages over 300 Rust files and marks them for the next sync; about 390 ms on an 86-file package); an edit to bodies or positions re-resolves the file and its callers (about 200 ms); a renamed package re-resolves on the next sync. Files no `mod` includes get no edges, and `impl` blocks in them are never targets. The map schema moves to v4, so older maps are rebuilt once. Known limits, by design (a call is left unlinked rather than linked wrongly): names bound inside a function or an inline module (`use`, types, nested modules, generics) only hide outer ones, they are not resolved; calls inside inline modules resolve only through `crate::`, `self` and `Self`; `#[path]` modules are not followed; a method of a trait implementation may be linked when another trait in scope supplies a same-named default method; comments inside the generic list of an `impl` are not understood; in a package over 300 Rust files the hook may leave an edge stale until the next `elo map sync`, which finishes it. The post-tool-use hook now refreshes the map for every language the map reads (it listed only JavaScript and TypeScript extensions).
+- `elo map diff [--base REV] [--depth N] [--json]`: the functions, methods and types a git diff touches (changed, added or removed, untracked files included) and who calls them, read from the repository of the current folder; a linked worktree uses its main checkout's map. Entities are told apart by name, kind and container; renames read the base version under the old path; a pure insertion or deletion does not mark its neighbours; paths git must quote and unreadable files are reported. About 1.7 s on a 65-entity diff.
+
 ## [0.3.10]
 
 ### Fixed

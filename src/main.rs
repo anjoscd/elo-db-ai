@@ -287,6 +287,19 @@ enum MapCommand {
         #[arg(long)]
         target: Option<PathBuf>,
     },
+    /// Entities a git diff touches and who calls them (for reviews). Reads the git
+    /// repository of the current folder; a linked worktree maps to its main checkout.
+    Diff {
+        /// Revision to compare the working tree with.
+        #[arg(long, default_value = "HEAD")]
+        base: String,
+        /// Levels of callers (1 = direct callers).
+        #[arg(long, default_value_t = 1)]
+        depth: usize,
+        /// Machine readable output.
+        #[arg(long)]
+        json: bool,
+    },
     /// Query the code map.
     Query {
         /// Entities declared in this file.
@@ -1095,6 +1108,13 @@ fn run_map(root: &Path, cmd: MapCommand) -> Result<ExitCode, AppError> {
                 "indexed {} · unchanged {} · removed {} · skipped {} · reanalyzed {}",
                 report.indexed, report.unchanged, report.removed, report.skipped, report.resolved
             )?;
+            Ok(ExitCode::SUCCESS)
+        }
+        MapCommand::Diff { base, depth, json } => {
+            let cwd = std::env::current_dir()?;
+            let report = elo_ctx::map::diff::diff(root, &cwd, &base, depth)?;
+            let mut out = std::io::stdout().lock();
+            elo_ctx::map::diff::print(&mut out, &report, json)?;
             Ok(ExitCode::SUCCESS)
         }
         MapCommand::Query {
