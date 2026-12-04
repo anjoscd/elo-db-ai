@@ -623,6 +623,267 @@ impl MapStore {
         Ok(report)
     }
 
+    /// Second pass for Rust (see `scip`), after `sync`: for each outermost Cargo project
+    /// that overlaps the synced folder, rust-analyzer runs again only when the project's
+    /// `.rs` files, manifests or lock file changed; otherwise the cached links are
+    /// applied to the calls still unresolved (a hook edit may have re-resolved a file).
+    /// `ELO_MAP_SCIP=0` turns it off; `ELO_MAP_SCIP_TIMEOUT` (seconds, default 300).
+    pub fn scip_pass(
+        &mut self,
+        root: &Path,
+        target: Option<&Path>,
+        fresh: bool,
+        report: &mut SyncReport,
+    ) -> Result<(), MapError> {
+        if std::env::var("ELO_MAP_SCIP").is_ok_and(|value| value.trim() == "0") {
+            return Ok(());
+        }
+        let fresh =
+            fresh || std::env::var("ELO_MAP_SCIP_FRESH").is_ok_and(|value| value.trim() == "1");
+        let timeout = std::env::var("ELO_MAP_SCIP_TIMEOUT")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .filter(|secs| *secs > 0)
+            .unwrap_or(300);
+        let root = fs::canonicalize(root)?;
+        let base = resolve_base(&root, target)?;
+        let scope = scope_prefix(&root, &base);
+        let manifests: Vec<String> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT substr(key, 7) FROM meta WHERE key LIKE 'cargo:%' ORDER BY key")?;
+            let rows = stmt.query_map(params![], |row| row.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .filter(|manifest| join_rel(&root, manifest).is_file())
+                .collect()
+        };
+        let dirs: Vec<String> = manifests
+            .iter()
+            .map(|manifest| manifest.trim_end_matches("Cargo.toml").to_string())
+            .collect();
+        let outer: Vec<&String> = dirs
+            .iter()
+            .filter(|dir| {
+                !dirs
+                    .iter()
+                    .any(|other| other != *dir && dir.starts_with(other.as_str()))
+            })
+            .filter(|dir| dir.starts_with(&scope) || scope.starts_with(dir.as_str()))
+            .collect();
+        // A project whose manifest went, or that is now inside an outer one, keeps
+        // its cache and its links: tree-sitter resolves its files again and the cache
+        // goes, so no link of it survives.
+        let orphans: Vec<String> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT substr(key, 6) FROM meta WHERE key LIKE 'scip:%' ORDER BY key")?;
+            let rows = stmt.query_map(params![], |row| row.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .filter(|dir| !outer.contains(&dir))
+                .filter(|dir| dir.starts_with(&scope) || scope.starts_with(dir.as_str()))
+                .collect()
+        };
+        for dir in orphans {
+            report.resolved += self.resolve_rust_project(&root, &dir)?;
+            self.conn.execute(
+                "DELETE FROM meta WHERE key = ?1",
+                params![format!("scip:{dir}")],
+            )?;
+        }
+        let mut bin: Option<Option<PathBuf>> = None;
+        for dir in outer {
+            let mapped: bool = self.conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM files WHERE substr(path, 1, length(?1)) = ?1 AND path LIKE '%.rs')",
+                params![dir],
+                |row| row.get(0),
+            )?;
+            if !mapped {
+                continue;
+            }
+            // what rust-analyzer reads is the disk, not the map: fingerprint the disk
+            let sources = rust_sources(&root, dir);
+            let fingerprint = fingerprint_of(&sources);
+            let key = format!("scip:{dir}");
+            let cached: Option<ScipCache> = self
+                .conn
+                .query_row(
+                    "SELECT value FROM meta WHERE key = ?1",
+                    params![key],
+                    |row| row.get::<_, String>(0),
+                )
+                .ok()
+                .and_then(|text| serde_json::from_str(&text).ok());
+            let now = now_nanos() / 1_000_000_000;
+            let previous_links = cached.as_ref().is_some_and(|cache| !cache.links.is_empty());
+            // The fingerprint cannot see every input of a build (a variable a build
+            // script reads, a file in a tool folder): a result is trusted for a day at
+            // most, and `--scip-fresh` runs it anyway. A failure is retried after an
+            // hour (not on every sync: a timeout costs minutes).
+            let reusable = cached.filter(|cache| {
+                let age = now.saturating_sub(cache.at);
+                !fresh
+                    && cache.fingerprint == fingerprint
+                    && age < SCIP_MAX_AGE_SECS
+                    && (cache.error.is_none() || age < SCIP_RETRY_SECS)
+            });
+            let cache = match reusable {
+                Some(cache) => cache,
+                None => {
+                    // too many files to tell an edit from none: no run, and the links of
+                    // an earlier run go; retried after an hour like any failure
+                    if sources.contains_key(UNBOUNDED) {
+                        report.scip_failed += 1;
+                        if previous_links {
+                            report.resolved += self.resolve_rust_project(&root, dir)?;
+                        }
+                        self.store_scip_cache(
+                            &key,
+                            &ScipCache {
+                                fingerprint,
+                                at: now,
+                                error: Some(format!(
+                                    "over {SOURCES_MAX} files and folders to fingerprint"
+                                )),
+                                hashes: std::collections::BTreeMap::new(),
+                                links: Vec::new(),
+                            },
+                        )?;
+                        continue;
+                    }
+                    let Some(bin) = bin.get_or_insert_with(super::scip::available).clone() else {
+                        report.scip_missing = true;
+                        // the links of an earlier run may no longer hold: without
+                        // rust-analyzer to check them, they go (tree-sitter alone), and so
+                        // does the cache, so the next sync looks for rust-analyzer again
+                        if previous_links {
+                            report.resolved += self.resolve_rust_project(&root, dir)?;
+                            self.conn
+                                .execute("DELETE FROM meta WHERE key = ?1", params![key])?;
+                        }
+                        continue;
+                    };
+                    // any change but a lock file's means the index matches neither
+                    // version
+                    let unlocked = |sources: &std::collections::BTreeMap<String, String>| {
+                        sources
+                            .iter()
+                            .filter(|(path, _)| {
+                                *path != "Cargo.lock" && !path.ends_with("/Cargo.lock")
+                            })
+                            .map(|(path, hash)| (path.clone(), hash.clone()))
+                            .collect::<Vec<_>>()
+                    };
+                    // A lock file that changed while it ran leaves it unknown which one
+                    // the index used: run once more with the lock now in place; a second
+                    // change is an edit.
+                    let mut before = sources;
+                    let mut second = false;
+                    let (result, after, edited) = loop {
+                        let started = std::time::Instant::now();
+                        let result = super::scip::index(
+                            &bin,
+                            &root,
+                            &join_rel(&root, dir),
+                            Duration::from_secs(timeout),
+                        );
+                        report.scip_ms += started.elapsed().as_millis() as u64;
+                        report.scip_ran += 1;
+                        let after = rust_sources(&root, dir);
+                        let edited = unlocked(&after) != unlocked(&before);
+                        // any change of a lock (one appearing included: rust-analyzer
+                        // does not write the project's own)
+                        let lock_moved = !edited && after != before;
+                        if lock_moved && !second && result.is_ok() {
+                            second = true;
+                            before = after;
+                            continue;
+                        }
+                        break (result, after, edited || lock_moved);
+                    };
+                    let fingerprint = fingerprint_of(&after);
+                    let sources = after;
+                    // Edges a previous run added stay until their file is resolved again;
+                    // its answer may have changed with files elsewhere, so tree-sitter
+                    // resolves the whole project again before the new links apply (and
+                    // also when the disk changed while it ran: then no link applies, and
+                    // the old ones must go).
+                    report.resolved += self.resolve_rust_project(&root, dir)?;
+                    if edited {
+                        // edited while it ran: the index matches neither version, and
+                        // the cache of an earlier run goes too (it may be what a
+                        // `--scip-fresh` run was meant to replace)
+                        report.scip_failed += 1;
+                        self.conn
+                            .execute("DELETE FROM meta WHERE key = ?1", params![key])?;
+                        continue;
+                    }
+                    let (links, error) = match result {
+                        Ok(links) => (links, None),
+                        Err(error) => {
+                            report.scip_failed += 1;
+                            (Vec::new(), Some(error))
+                        }
+                    };
+                    let cache = ScipCache {
+                        fingerprint,
+                        at: now,
+                        error,
+                        hashes: sources
+                            .into_iter()
+                            .filter(|(path, _)| path.ends_with(".rs"))
+                            .collect(),
+                        links,
+                    };
+                    self.store_scip_cache(&key, &cache)?;
+                    cache
+                }
+            };
+            let tx = self.conn.unchecked_transaction()?;
+            report.scip_linked += super::scip::apply(&tx, &cache.links, &cache.hashes)?;
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
+    /// Keeps `cache` in `meta` under `key`.
+    fn store_scip_cache(&self, key: &str, cache: &ScipCache) -> Result<(), MapError> {
+        let text =
+            serde_json::to_string(cache).map_err(|error| MapError::Json(error.to_string()))?;
+        self.conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2",
+            params![key, text],
+        )?;
+        Ok(())
+    }
+
+    /// Tree-sitter resolves every mapped `.rs` file of the Cargo project in `dir` again,
+    /// which drops the edges an earlier rust-analyzer run added there.
+    fn resolve_rust_project(&self, root: &Path, dir: &str) -> Result<usize, MapError> {
+        let rust_files: Vec<String> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT path FROM files WHERE substr(path, 1, length(?1)) = ?1 AND path LIKE '%.rs' ORDER BY path",
+            )?;
+            let rows = stmt.query_map(params![dir], |row| row.get(0))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        let tx = self.conn.unchecked_transaction()?;
+        let plan = resolve::Plan {
+            changed: rust_files,
+            removed: Vec::new(),
+            dependents: Vec::new(),
+            export_names: Vec::new(),
+            membership_changed: false,
+            everything: false,
+            from_hook: false,
+            rust_modules_changed: false,
+        };
+        let resolved = resolve::run(&tx, root, &plan)?;
+        tx.commit()?;
+        Ok(resolved)
+    }
+
     /// path -> (mtime, size, hash) of every indexed file.
     fn stored_files(&self) -> Result<HashMap<String, (i64, i64, String)>, MapError> {
         let mut stmt = self
@@ -1067,4 +1328,526 @@ fn hash_of(bytes: &[u8]) -> String {
         out.push_str(&format!("{byte:02x}"));
     }
     out
+}
+
+/// What `scip_pass` keeps per Cargo project in `meta` (`scip:<folder>`): the
+/// fingerprint of its sources when rust-analyzer last ran, and the links it found.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ScipCache {
+    fingerprint: String,
+    /// When rust-analyzer ran (seconds since the epoch).
+    #[serde(default)]
+    at: i64,
+    /// Content hash of each `.rs` file rust-analyzer read; a link applies only while
+    /// the map holds that same version of both of its files.
+    #[serde(default)]
+    hashes: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    links: Vec<super::scip::Link>,
+}
+
+/// Hidden folders `rust_sources` does not walk: version control, editors, agents,
+/// environments and caches, never read by `include!` and often written meanwhile.
+const TOOL_HIDDEN: &[&str] = &[
+    ".git",
+    ".elo",
+    ".hg",
+    ".svn",
+    ".jj",
+    ".idea",
+    ".vscode",
+    ".fleet",
+    ".zed",
+    ".venv",
+    ".direnv",
+    ".cache",
+    ".next",
+    ".turbo",
+    ".nuxt",
+    ".parcel-cache",
+    ".pnpm-store",
+    ".yarn",
+    ".gradle",
+    ".tox",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+];
+
+/// Most entries `rust_sources` records before it gives up (a link to a huge folder).
+const SOURCES_MAX: usize = 200_000;
+/// Key `rust_sources` adds when it gave up: the cache is then never reused.
+const UNBOUNDED: &str = "!unbounded";
+
+/// A rust-analyzer result is reused for this many seconds at most.
+const SCIP_MAX_AGE_SECS: i64 = 24 * 3600;
+
+/// A failed rust-analyzer run is retried after this many seconds.
+const SCIP_RETRY_SECS: i64 = 3600;
+
+/// Every file under the folder `dir` (relative, ending in `/` or empty), as
+/// rust-analyzer will find them on disk: path -> content hash (`.rs`, `Cargo.toml`,
+/// `Cargo.lock`) or size and modification time (anything else).
+/// Unlike the map, it enters hidden folders (an `include!` may read
+/// `.generated/x.rs`), except those of tools and caches (`TOOL_HIDDEN`: written while
+/// rust-analyzer runs, they would look like an edit), and follows links, to files and to
+/// folders, inside the project or not (rust-analyzer reads through them); a folder
+/// already on the way down (a loop) counts by where its link points. Only regular files
+/// are read; anything else (a FIFO, a device) counts by its kind. It skips build output
+/// and caches and worktree copies, as the map does, and the folders `CARGO_TARGET_DIR`
+/// and `CARGO_HOME` name. Past `SOURCES_MAX` entries it stops
+/// and adds `UNBOUNDED`: then rust-analyzer does not run (an edit could go unseen).
+fn rust_sources(root: &Path, dir: &str) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    let start = join_rel(root, dir);
+    let real_start = fs::canonicalize(&start).unwrap_or_else(|_| start.clone());
+    let cargo_dirs = cargo_dirs(&real_start);
+    // each folder to walk, with the real paths of the folders above it (loop check)
+    let mut stack: Vec<(PathBuf, std::rc::Rc<Vec<PathBuf>>)> =
+        vec![(start, std::rc::Rc::new(vec![real_start.clone()]))];
+    // every entry seen, folders included (the cap), and the path dependencies outside
+    // the project already queued
+    let mut visited = 0usize;
+    let mut outside_deps: HashSet<PathBuf> = HashSet::new();
+    while let Some((folder, above)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > SOURCES_MAX {
+                out.insert(UNBOUNDED.to_string(), String::new());
+                return out;
+            }
+            let path = entry.path();
+            let Ok(link) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let name = entry.file_name().to_string_lossy().to_string();
+            let is_link = link.file_type().is_symlink();
+            let target = if is_link {
+                fs::read_link(&path)
+                    .map(|target| target.display().to_string())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let metadata = if is_link {
+                match fs::metadata(&path) {
+                    Ok(metadata) => metadata,
+                    // dangling: only where it points
+                    Err(_) => {
+                        out.insert(relative(root, &path), format!("!link:{target}"));
+                        continue;
+                    }
+                }
+            } else {
+                link
+            };
+            if metadata.is_dir() {
+                if not_a_source_dir(&path, &name) {
+                    continue;
+                }
+                let Ok(real) = fs::canonicalize(&path) else {
+                    continue;
+                };
+                // Cargo's own output and home, wherever they are set to live
+                if cargo_dirs.contains(&real) {
+                    continue;
+                }
+                if is_link {
+                    out.insert(relative(root, &path), format!("!link:{target}"));
+                }
+                if above.contains(&real) {
+                    continue;
+                }
+                let mut chain = (*above).clone();
+                chain.push(real);
+                stack.push((path, std::rc::Rc::new(chain)));
+                continue;
+            }
+            if !metadata.is_file() {
+                out.insert(relative(root, &path), "!special".to_string());
+                continue;
+            }
+            // Sources and manifests by content; any other file (what `include!`,
+            // `include_str!` or a build script may read) by size and modification time.
+            let hash = if name.ends_with(".rs") || name == "Cargo.toml" || name == "Cargo.lock" {
+                let bytes = read_regular(&path).unwrap_or_default();
+                // a path dependency outside the project is read by rust-analyzer too
+                if name == "Cargo.toml" {
+                    for dep in path_dependencies(&path, &bytes) {
+                        // outside the project, or inside a folder the walk skips
+                        // (`vendor/`, say): walked from the dependency itself
+                        let walked = dep.starts_with(&real_start)
+                            && dep
+                                .strip_prefix(&real_start)
+                                .map(|rest| {
+                                    let mut at = real_start.clone();
+                                    rest.components().all(|part| {
+                                        at.push(part);
+                                        let name = part.as_os_str().to_string_lossy();
+                                        !not_a_source_dir(&at, &name) && !cargo_dirs.contains(&at)
+                                    })
+                                })
+                                .unwrap_or(false);
+                        if !walked && outside_deps.insert(dep.clone()) {
+                            stack.push((dep.clone(), std::rc::Rc::new(vec![dep])));
+                        }
+                    }
+                }
+                hash_of(&bytes)
+            } else {
+                format!("{}:{}", metadata.len(), mtime_nanos(&metadata))
+            };
+            out.insert(relative(root, &path), hash);
+        }
+    }
+    // what else changes how rust-analyzer resolves without touching a source: Cargo
+    // configuration and toolchain files in the folder and above it, and the flags
+    let mut folder = Some(join_rel(root, dir));
+    while let Some(current) = folder {
+        for name in [
+            ".cargo/config.toml",
+            ".cargo/config",
+            "rust-toolchain.toml",
+            "rust-toolchain",
+        ] {
+            if let Some(bytes) = read_regular(&current.join(name)) {
+                out.insert(
+                    format!("!config:{}", current.join(name).display()),
+                    hash_of(&bytes),
+                );
+            }
+        }
+        folder = current.parent().map(Path::to_path_buf);
+    }
+    // Cargo's own configuration, wherever the project lives
+    for home in cargo_homes() {
+        for name in ["config.toml", "config"] {
+            if let Some(bytes) = read_regular(&home.join(name)) {
+                out.insert(
+                    format!("!config:{}", home.join(name).display()),
+                    hash_of(&bytes),
+                );
+            }
+        }
+    }
+    for var in [
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "CARGO_BUILD_TARGET",
+        "RUSTUP_TOOLCHAIN",
+        "CARGO_TARGET_DIR",
+        "CARGO_BUILD_TARGET_DIR",
+    ] {
+        if let Ok(value) = std::env::var(var) {
+            out.insert(format!("!env:{var}"), hash_of(value.as_bytes()));
+        }
+    }
+    out
+}
+
+/// The bytes of `path` when it is (or links to) a regular file; never opens a FIFO or a
+/// device, which could block or never end.
+fn read_regular(path: &Path) -> Option<Vec<u8>> {
+    if !fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    fs::read(path).ok()
+}
+
+/// The folders that `path = "..."` dependencies of the manifest at `manifest` name:
+/// `[dependencies]`, `[dev-dependencies]`, `[build-dependencies]` (also under
+/// `[target.*]`), `[workspace.dependencies]`, `[patch.*]` and `[replace]`; resolved
+/// and real. Other tables (`[package.metadata]`, say) are not Cargo's to build.
+fn path_dependencies(manifest: &Path, bytes: &[u8]) -> Vec<PathBuf> {
+    fn deps(table: Option<&toml::Value>, out: &mut Vec<String>) {
+        let Some(toml::Value::Table(table)) = table else {
+            return;
+        };
+        for spec in table.values() {
+            if let Some(toml::Value::String(path)) = spec.get("path") {
+                out.push(path.clone());
+            }
+        }
+    }
+    fn kinds(table: &toml::Value, out: &mut Vec<String>) {
+        for kind in ["dependencies", "dev-dependencies", "build-dependencies"] {
+            deps(table.get(kind), out);
+        }
+    }
+    let Some(folder) = manifest.parent() else {
+        return Vec::new();
+    };
+    let Ok(value) = std::str::from_utf8(bytes)
+        .map_err(|_| ())
+        .and_then(|text| text.parse::<toml::Value>().map_err(|_| ()))
+    else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
+    kinds(&value, &mut paths);
+    if let Some(toml::Value::Table(targets)) = value.get("target") {
+        for target in targets.values() {
+            kinds(target, &mut paths);
+        }
+    }
+    deps(
+        value.get("workspace").and_then(|w| w.get("dependencies")),
+        &mut paths,
+    );
+    if let Some(toml::Value::Table(patches)) = value.get("patch") {
+        for source in patches.values() {
+            deps(Some(source), &mut paths);
+        }
+    }
+    deps(value.get("replace"), &mut paths);
+    paths
+        .into_iter()
+        .filter_map(|path| fs::canonicalize(folder.join(path)).ok())
+        .filter(|path| path.is_dir())
+        .collect()
+}
+
+/// Folders `rust_sources` does not walk: tool and cache folders (`TOOL_HIDDEN`),
+/// hidden worktrees, and what the map skips among the rest.
+fn not_a_source_dir(path: &Path, name: &str) -> bool {
+    if name.starts_with('.') {
+        TOOL_HIDDEN
+            .iter()
+            .any(|skip| name.eq_ignore_ascii_case(skip))
+            || linked_worktree(path)
+    } else {
+        skipped_dir(path, name)
+    }
+}
+
+/// Where Cargo writes and keeps its own files, real paths: `CARGO_TARGET_DIR`,
+/// `CARGO_BUILD_TARGET_DIR` and `CARGO_HOME` (relative to the current folder, as Cargo
+/// reads them), and `build.target-dir` of every Cargo configuration it reads: in
+/// `start` and the folders above it, in `CARGO_HOME` and in `~/.cargo` (relative to
+/// the folder holding the `.cargo` folder, or to the home's parent).
+fn cargo_dirs(start: &Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_HOME"]
+        .iter()
+        .filter_map(|var| env_path(var))
+        .filter_map(|value| fs::canonicalize(value).ok())
+        .collect();
+    // (configuration file, folder its relative paths start from)
+    let mut configs: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut folder = Some(start.to_path_buf());
+    while let Some(current) = folder {
+        for name in [".cargo/config.toml", ".cargo/config"] {
+            configs.push((current.join(name), current.clone()));
+        }
+        folder = current.parent().map(Path::to_path_buf);
+    }
+    for home in cargo_homes() {
+        let base = home.parent().map(Path::to_path_buf).unwrap_or_default();
+        for name in ["config.toml", "config"] {
+            configs.push((home.join(name), base.clone()));
+        }
+    }
+    for (config, base) in configs {
+        let Some(bytes) = read_regular(&config) else {
+            continue;
+        };
+        let target = std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|text| text.parse::<toml::Value>().ok())
+            .and_then(|value| {
+                value
+                    .get("build")
+                    .and_then(|build| build.get("target-dir"))
+                    .and_then(|dir| dir.as_str().map(str::to_string))
+            });
+        if let Some(real) = target.and_then(|dir| fs::canonicalize(base.join(dir)).ok()) {
+            dirs.push(real);
+        }
+    }
+    dirs
+}
+
+/// A variable naming a path, when set and not empty.
+fn env_path(var: &str) -> Option<std::ffi::OsString> {
+    std::env::var_os(var).filter(|value| !value.is_empty())
+}
+
+/// Cargo's home folders whose configuration applies: `CARGO_HOME` (absolute, from the
+/// current folder) and `~/.cargo`.
+fn cargo_homes() -> Vec<PathBuf> {
+    let mut homes: Vec<PathBuf> = Vec::new();
+    if let Some(home) = env_path("CARGO_HOME").and_then(|value| std::path::absolute(value).ok()) {
+        homes.push(home);
+    }
+    if let Some(home) = env_path("HOME") {
+        homes.push(Path::new(&home).join(".cargo"));
+    }
+    homes
+}
+
+fn fingerprint_of(sources: &std::collections::BTreeMap<String, String>) -> String {
+    let mut digest = Sha256::new();
+    for (path, hash) in sources {
+        digest.update(format!("{path}\0{hash}\n"));
+    }
+    hash_of(&digest.finalize())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rust_sources_sees_hidden_folders_and_links_but_not_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join(".generated")).unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("target")).unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "include!(\"../.generated/x.rs\");\n",
+        )
+        .unwrap();
+        fs::write(root.join(".generated/x.rs"), "fn a() {}\n").unwrap();
+        fs::write(root.join(".git/HEAD"), "ref\n").unwrap();
+        fs::write(root.join("target/out.rs"), "fn b() {}\n").unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let before = rust_sources(&root, "");
+        assert!(before.contains_key(".generated/x.rs"));
+        assert!(before.contains_key("src/lib.rs"));
+        assert!(!before.keys().any(|path| path.starts_with(".git/")));
+        assert!(!before.keys().any(|path| path.starts_with("target/")));
+        fs::write(root.join(".generated/x.rs"), "fn a2() {}\n").unwrap();
+        let after = rust_sources(&root, "");
+        assert_ne!(fingerprint_of(&before), fingerprint_of(&after));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rust_sources_follows_folder_links_stops_at_loops_and_never_reads_a_fifo() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join(".generated")).unwrap();
+        fs::write(root.join(".generated/x.rs"), "fn a() {}\n").unwrap();
+        fs::write(outside.path().join("types.rs"), "type T = A;\n").unwrap();
+        fs::write(outside.path().join("y.rs"), "fn c() {}\n").unwrap();
+        std::os::unix::fs::symlink(outside.path().join("y.rs"), root.join("src/y.rs")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("src/generated")).unwrap();
+        std::os::unix::fs::symlink(root.join(".generated"), root.join("src/gen")).unwrap();
+        std::os::unix::fs::symlink(root.join("src"), root.join("src/loop")).unwrap();
+        let fifo = std::ffi::CString::new(
+            root.join(".generated/input.rs")
+                .to_string_lossy()
+                .as_bytes(),
+        )
+        .unwrap();
+        // SAFETY: plain syscall with a valid C string
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+        // a FIFO where Cargo's configuration goes must not block either
+        fs::create_dir_all(root.join(".cargo")).unwrap();
+        let config =
+            std::ffi::CString::new(root.join(".cargo/config.toml").to_string_lossy().as_bytes())
+                .unwrap();
+        // SAFETY: plain syscall with a valid C string
+        assert_eq!(unsafe { libc::mkfifo(config.as_ptr(), 0o644) }, 0);
+
+        let before = rust_sources(&root, "");
+        assert!(before.contains_key("src/y.rs"));
+        assert!(before.contains_key("src/generated/types.rs"));
+        assert!(before.contains_key("src/gen/x.rs"));
+        assert!(before.contains_key(".generated/x.rs"));
+        assert_eq!(
+            before.get(".generated/input.rs").map(String::as_str),
+            Some("!special")
+        );
+        assert!(before.contains_key("src/loop"));
+        assert!(!before.keys().any(|path| path.starts_with("src/loop/")));
+        assert!(!before.contains_key(UNBOUNDED));
+
+        // a change behind a link to a folder outside the project counts
+        fs::write(outside.path().join("types.rs"), "type T = Bee;\n").unwrap();
+        let after = rust_sources(&root, "");
+        assert_ne!(fingerprint_of(&before), fingerprint_of(&after));
+    }
+
+    #[test]
+    fn rust_sources_skips_tool_folders_and_hidden_worktrees() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        for folder in [".idea", ".vscode", ".jj", ".venv", ".wt", "src"] {
+            fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        fs::write(root.join("src/lib.rs"), "fn a() {}\n").unwrap();
+        fs::write(root.join(".idea/workspace.xml"), "x").unwrap();
+        fs::write(root.join(".vscode/settings.json"), "{}").unwrap();
+        fs::write(root.join(".jj/op"), "x").unwrap();
+        fs::write(root.join(".venv/pyvenv.cfg"), "x").unwrap();
+        fs::write(root.join(".wt/.git"), "gitdir: /repo/.git/worktrees/wt\n").unwrap();
+        fs::write(root.join(".wt/lib.rs"), "fn b() {}\n").unwrap();
+        let sources = rust_sources(&root, "");
+        assert!(sources.contains_key("src/lib.rs"));
+        for folder in [".idea/", ".vscode/", ".jj/", ".venv/", ".wt/"] {
+            assert!(
+                !sources.keys().any(|path| path.starts_with(folder)),
+                "{folder} was walked"
+            );
+        }
+    }
+
+    #[test]
+    fn rust_sources_follows_path_dependencies_outside_the_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let root = base.join("app");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(base.join("dep/src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[package.metadata.tool]\npath = \"../other\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n\n[patch.crates-io]\nfork = { path = \"vendor/fork\" }\n",
+        )
+        .unwrap();
+        fs::write(root.join("src/lib.rs"), "fn a() {}\n").unwrap();
+        fs::write(
+            base.join("dep/Cargo.toml"),
+            "[package]\nname = \"dep\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(base.join("dep/src/lib.rs"), "pub trait T {}\n").unwrap();
+        fs::create_dir_all(base.join("other")).unwrap();
+        fs::write(base.join("other/x.rs"), "fn o() {}\n").unwrap();
+        fs::create_dir_all(root.join("vendor/fork/src")).unwrap();
+        fs::write(root.join("vendor/fork/src/lib.rs"), "fn f() {}\n").unwrap();
+        let before = rust_sources(&root, "");
+        assert!(
+            !before.keys().any(|path| path.contains("other/")),
+            "a metadata path is not a dependency"
+        );
+        assert!(
+            before.contains_key(
+                &root
+                    .join("vendor/fork/src/lib.rs")
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            ) || before.contains_key("vendor/fork/src/lib.rs")
+        );
+        let dep_lib = base
+            .join("dep/src/lib.rs")
+            .to_string_lossy()
+            .replace('\\', "/");
+        assert!(before.contains_key(&dep_lib), "{before:?}");
+        fs::write(
+            base.join("dep/src/lib.rs"),
+            "pub trait T { fn go(&self) {} }\n",
+        )
+        .unwrap();
+        let after = rust_sources(&root, "");
+        assert_ne!(fingerprint_of(&before), fingerprint_of(&after));
+    }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "elo-ctx"
-version = "0.3.11"
+version = "0.3.12"
 edition = "2021"
 license-file = "LICENSE"
 description = "Local context and memory engine for coding agents"
@@ -31,5 +31,8 @@ tree-sitter-typescript = "0.23"
 unicode-normalization = "0.1"
 tempfile = "3.13.0"
 tree-sitter-rust = "0.24"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
 
 [dev-dependencies]

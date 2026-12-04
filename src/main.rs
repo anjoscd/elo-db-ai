@@ -281,11 +281,20 @@ enum MaintainCmd {
 
 #[derive(Debug, Subcommand)]
 enum MapCommand {
-    /// Index the code map (incremental).
+    /// Index the code map (incremental). Then, when rust-analyzer is installed, link the
+    /// Rust calls tree-sitter left unresolved; its result is cached per Cargo project
+    /// for a day at most, keyed by the project's files, manifests, path dependencies,
+    /// Cargo configuration, toolchain files and build flags. Not tracked: other
+    /// variables a build script reads, and files in tool and cache folders (.idea,
+    /// .vscode, .cache, .venv, ...); after changing those, pass --scip-fresh.
     Sync {
         /// Folder to index, relative to the repository root.
         #[arg(long)]
         target: Option<PathBuf>,
+        /// Run rust-analyzer even when its cached result looks current
+        /// (also ELO_MAP_SCIP_FRESH=1).
+        #[arg(long)]
+        scip_fresh: bool,
     },
     /// Entities a git diff touches and who calls them (for reviews). Reads the git
     /// repository of the current folder; a linked worktree maps to its main checkout.
@@ -360,6 +369,8 @@ enum AppError {
 }
 
 fn main() -> ExitCode {
+    // a parent may have left SIGCHLD ignored; rust-analyzer runs need it back
+    elo_ctx::map::scip::default_sigchld();
     let cli = Cli::parse();
     match execute(cli) {
         Ok(code) => code,
@@ -1100,14 +1111,42 @@ fn run_discover(root: &Path) -> Result<ExitCode, AppError> {
 
 fn run_map(root: &Path, cmd: MapCommand) -> Result<ExitCode, AppError> {
     match cmd {
-        MapCommand::Sync { target } => {
-            let report = elo_ctx::map::sync(root, target.as_deref())?;
+        MapCommand::Sync { target, scip_fresh } => {
+            let report = elo_ctx::map::sync_with(
+                root,
+                target.as_deref(),
+                elo_ctx::map::SyncOptions {
+                    scip: true,
+                    scip_fresh,
+                },
+            )?;
             let mut out = std::io::stdout().lock();
             writeln!(
                 out,
                 "indexed {} · unchanged {} · removed {} · skipped {} · reanalyzed {}",
                 report.indexed, report.unchanged, report.removed, report.skipped, report.resolved
             )?;
+            if report.scip_ran > 0 || report.scip_linked > 0 {
+                write!(out, "rust-analyzer: linked {} calls", report.scip_linked)?;
+                if report.scip_ran > 0 {
+                    write!(
+                        out,
+                        " · indexed {} project(s) in {:.1} s",
+                        report.scip_ran,
+                        report.scip_ms as f64 / 1000.0
+                    )?;
+                }
+                if report.scip_failed > 0 {
+                    write!(out, " · failed {}", report.scip_failed)?;
+                }
+                writeln!(out)?;
+            }
+            if report.scip_missing {
+                writeln!(
+                    out,
+                    "rust-analyzer not found: Rust calls linked by tree-sitter only (rustup component add rust-analyzer)"
+                )?;
+            }
             Ok(ExitCode::SUCCESS)
         }
         MapCommand::Diff { base, depth, json } => {

@@ -234,11 +234,12 @@ dependencies = [
 
 [[package]]
 name = "elo-ctx"
-version = "0.3.11"
+version = "0.3.12"
 dependencies = [
  "chrono",
  "clap",
  "flate2",
+ "libc",
  "rusqlite",
  "serde",
  "serde_json",

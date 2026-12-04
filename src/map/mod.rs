@@ -6,6 +6,7 @@ pub mod query;
 pub mod refs;
 pub mod resolve;
 mod rust;
+pub mod scip;
 pub mod store;
 
 use std::path::Path;
@@ -72,6 +73,25 @@ pub struct SyncReport {
     pub skipped: usize,
     /// Files whose references were (re)resolved in this run.
     pub resolved: usize,
+    /// Rust calls linked by rust-analyzer (SCIP) that tree-sitter left unresolved.
+    pub scip_linked: usize,
+    /// Cargo projects rust-analyzer indexed in this run (unchanged ones reuse the cache).
+    pub scip_ran: usize,
+    /// Cargo projects where rust-analyzer failed or ran out of time.
+    pub scip_failed: usize,
+    /// Milliseconds spent running rust-analyzer.
+    pub scip_ms: u64,
+    /// Cargo projects to index but no working rust-analyzer installed.
+    pub scip_missing: bool,
+}
+
+/// Options of `map sync`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SyncOptions {
+    /// After tree-sitter, link the Rust calls it left unresolved with rust-analyzer.
+    pub scip: bool,
+    /// Run rust-analyzer even when its cached links look current (`--scip-fresh`).
+    pub scip_fresh: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -90,7 +110,21 @@ pub enum MapError {
 
 /// Index `target` (default: the whole `root`), incrementally.
 pub fn sync(root: &Path, target: Option<&Path>) -> Result<SyncReport, MapError> {
-    store::MapStore::open(root)?.sync(root, target)
+    sync_with(root, target, SyncOptions::default())
+}
+
+/// [`sync`] with options (the CLI turns rust-analyzer on).
+pub fn sync_with(
+    root: &Path,
+    target: Option<&Path>,
+    options: SyncOptions,
+) -> Result<SyncReport, MapError> {
+    let mut store = store::MapStore::open(root)?;
+    let mut report = store.sync(root, target)?;
+    if options.scip {
+        store.scip_pass(root, target, options.scip_fresh, &mut report)?;
+    }
+    Ok(report)
 }
 
 /// Reindex only `file` in an existing map; a deleted file is removed.
