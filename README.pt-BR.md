@@ -8,7 +8,7 @@
 [![Release](https://img.shields.io/github/v/release/anjoscd/elo-db-ai)](https://github.com/anjoscd/elo-db-ai/releases/latest)
 [![Licença: FSL-1.1-ALv2](https://img.shields.io/badge/licen%C3%A7a-FSL--1.1--ALv2-blue)](LICENSE)
 
-[Para começar](#para-começar) · [Como funciona](#como-funciona) · [Comandos](#comandos-mais-usados) · [Documentação](#documentação) · [English](README.md)
+[Para começar](#para-começar) · [Como funciona](#como-funciona) · [Ligue o seu app](#ligue-o-seu-app) · [Comandos](#comandos-mais-usados) · [Documentação](#documentação) · [English](README.md)
 
 </div>
 
@@ -101,18 +101,181 @@ Junte isso ao arquivo indicado, e o próximo pedido que falar de credenciais já
 - 📋 **Quadro de trabalho.** Projetos, tarefas e passagens que atravessam as conversas. [Mais](docs/GUIA.pt-BR.md#projetos-tarefas-e-passagens)
 - 🔍 **Explicável.** O `elo explain` mostra por que cada item foi enviado; o `elo stats` mostra o que foi de fato usado.
 
-## Ferramentas suportadas
+## Ligue o seu app
 
-| Ferramenta | Ganchos | MCP | Exportação de regras |
-|---|:---:|:---:|---|
-| Claude Code | ✅ | ✅ | `AGENTS.md` |
-| Codex | ✅ | ✅ | `AGENTS.md` |
-| Gemini CLI | ✅ | ✅ | `GEMINI.md` |
-| Cursor | ✅ | ✅ | `.cursor/rules/` |
-| GitHub Copilot | ✅ | ✅ | `.github/copilot-instructions.md` |
-| VS Code, Windsurf, Zed, JetBrains | — | ✅ | `AGENTS.md` e formatos próprios |
+| App | Ligação | As regras chegam | Onde se configura | Configuração |
+|---|---|:---:|---|---|
+| Claude Code | Ganchos + MCP | Sozinhas | `~/.claude/settings.json`, `~/.claude.json` | `elo setup claude` |
+| Claude (app de desktop) | MCP | Quando o agente pede | `claude_desktop_config.json` | Editar o arquivo |
+| Codex CLI | Ganchos + MCP | Sozinhas | `~/.codex/hooks.json`, `~/.codex/config.toml` | `elo setup codex` |
+| Codex (app de desktop, extensão do editor) | MCP | Quando o agente pede | `~/.codex/config.toml` (o mesmo do CLI) | `elo setup codex` |
+| Gemini CLI | Ganchos + MCP | Sozinhas | `~/.gemini/settings.json` | `elo setup gemini` |
+| Antigravity | MCP | Quando o agente pede | `~/.gemini/config/mcp_config.json` | Editar o arquivo |
+| GitHub Copilot CLI | Ganchos + MCP | Sozinhas | `~/.copilot/hooks/elo.json`, `.vscode/mcp.json` | `elo setup copilot` |
+| VS Code | MCP | Quando o agente pede | `mcp.json` na pasta de usuário do VS Code | `elo setup vscode` |
+| Cursor | Ganchos + MCP | Sozinhas | `~/.cursor/hooks.json`, `~/.cursor/mcp.json` | `elo setup cursor` |
+| Orca | Pelos agentes que ele roda | Sozinhas | Os arquivos de cada agente | Configurar cada agente |
+| Windsurf · Zed · JetBrains | MCP | Quando o agente pede | Mostrado pelo `elo setup` | `elo setup windsurf` / `zed` / `jetbrains` |
+| Grok Build (terminal) | MCP | Quando o agente pede | Configuração de MCP do Grok Build | `grok mcp add` |
+| Grok (site e app de celular) | ❌ Não suportado | — | — | — |
 
-Os ganchos entregam o contexto sozinhos; o MCP deixa o agente consultar a memória por conta própria. Configuração de cada ferramenta: [Integrações](docs/INTEGRACOES.pt-BR.md).
+**Antes de qualquer um:** instale o ELO e rode `elo init` na sua pasta de trabalho ([Para começar](#para-começar)). O `elo setup <ferramenta>` não grava nada: ele mostra cada bloco com o arquivo onde ele vai, para você juntar. Reinicie o app depois de mudar a configuração.
+
+**"Sozinhas" ou "quando o agente pede"?** Com ganchos, o ELO entrega ao agente as regras que valem antes de cada pedido e antes de cada arquivo que ele toca. Só com MCP, o próprio agente precisa chamar o ELO, então ponha esta linha nas instruções do projeto no app:
+
+```text
+No começo de cada tarefa, chame elo_recall com as palavras principais da tarefa e siga todas as leis que ele devolver.
+```
+
+<details>
+<summary><b>Claude Code</b></summary>
+
+```sh
+elo setup claude
+```
+
+Ele mostra dois blocos. Junte o primeiro (ganchos) ao `~/.claude/settings.json` e o segundo (MCP) ao `~/.claude.json`, mantendo o que já existe. Abra uma sessão nova: a partir daí, todo pedido leva as regras que valem.
+
+</details>
+<details>
+<summary><b>Claude (app de desktop)</b></summary>
+
+Abra Settings → Developer → Edit Config, ou o arquivo direto:
+
+- macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`
+- Windows: `%APPDATA%\Claude\claude_desktop_config.json`
+
+Acrescente o ELO com o caminho completo do `elo` (descubra com `which elo`; o app não enxerga o `PATH` do terminal):
+
+```json
+{
+  "mcpServers": {
+    "elo": {
+      "command": "/full/path/to/elo",
+      "args": ["mcp", "--root", "/path/to/workspace"]
+    }
+  }
+}
+```
+
+Reinicie o Claude. As ferramentas do ELO aparecem no menu de ferramentas de uma conversa nova.
+
+</details>
+<details>
+<summary><b>Codex (CLI, app de desktop e extensão do editor)</b></summary>
+
+```sh
+elo setup codex
+```
+
+Junte o bloco de ganchos ao `~/.codex/hooks.json` (usado pelo Codex CLI) e o bloco de MCP ao `~/.codex/config.toml`. O app de desktop e a extensão do editor leem esse mesmo `config.toml`, então uma configuração serve aos três ([documentação de MCP do Codex](https://developers.openai.com/codex/mcp)):
+
+```toml
+[mcp_servers.elo]
+command = "elo"
+args = ["mcp", "--root", "/path/to/workspace"]
+```
+
+</details>
+<details>
+<summary><b>Gemini CLI</b></summary>
+
+```sh
+elo setup gemini
+```
+
+Junte o bloco mostrado (ganchos e MCP juntos) ao `~/.gemini/settings.json`.
+
+</details>
+<details>
+<summary><b>Antigravity</b></summary>
+
+No app: painel do agente → MCP Servers → Manage MCP Servers → View raw config. Ou edite `~/.gemini/config/mcp_config.json` (todos os projetos) ou `.agents/mcp_config.json` (um projeto) ([documentação de MCP do Antigravity](https://antigravity.google/docs/mcp)):
+
+```json
+{
+  "mcpServers": {
+    "elo": {
+      "command": "/full/path/to/elo",
+      "args": ["mcp", "--root", "/path/to/workspace"]
+    }
+  }
+}
+```
+
+</details>
+<details>
+<summary><b>GitHub Copilot CLI</b></summary>
+
+```sh
+elo setup copilot
+```
+
+Salve o bloco de ganchos como `~/.copilot/hooks/elo.json` (ou `.github/hooks/elo.json` com `elo setup copilot --project`) e junte o bloco de MCP ao `.vscode/mcp.json`.
+
+</details>
+<details>
+<summary><b>VS Code</b></summary>
+
+```sh
+elo setup vscode
+```
+
+Junte o bloco ao `mcp.json` da sua pasta de usuário do VS Code (o comando mostra o caminho; no macOS, `~/Library/Application Support/Code/User/mcp.json`), ou ao `.vscode/mcp.json` de um projeto. Repare que o VS Code usa `servers`, e não `mcpServers`:
+
+```json
+{
+  "servers": {
+    "elo": {
+      "type": "stdio",
+      "command": "elo",
+      "args": ["mcp", "--root", "/path/to/workspace"]
+    }
+  }
+}
+```
+
+</details>
+<details>
+<summary><b>Cursor</b></summary>
+
+```sh
+elo setup cursor
+```
+
+Junte o bloco de ganchos ao `~/.cursor/hooks.json` e o bloco de MCP ao `~/.cursor/mcp.json` (ou `.cursor/mcp.json` de um projeto). Com os ganchos, as regras chegam sozinhas.
+
+</details>
+<details>
+<summary><b>Orca</b></summary>
+
+O Orca roda Claude Code, Codex, Gemini CLI e Copilot nos próprios terminais, e cada agente continua lendo a própria configuração. Configure o ELO em cada agente que você usa lá (`elo setup claude`, `elo setup codex`, ...): ele funciona dentro do Orca sem passo extra.
+
+</details>
+<details>
+<summary><b>Windsurf, Zed e JetBrains</b></summary>
+
+```sh
+elo setup windsurf    # ~/.config/devin/mcp_config.json (e o antigo ~/.codeium/windsurf/mcp_config.json)
+elo setup zed         # ~/.config/zed/settings.json, em "context_servers"
+elo setup jetbrains   # cole em Settings → Tools → AI Assistant → MCP
+```
+
+</details>
+<details>
+<summary><b>Grok Build (terminal)</b></summary>
+
+Acrescente o ELO como servidor local (stdio) com `grok mcp add`: comando `elo`, argumentos `mcp --root /path/to/workspace` ([guia de MCP do Grok Build](https://docs.x.ai/build/features/mcp-servers)).
+
+</details>
+<details>
+<summary><b>Grok (site e app de celular): por que não é suportado</b></summary>
+
+Os conectores do Grok rodam nos servidores da xAI e só alcançam um servidor MCP publicado na internet ([documentação da xAI](https://docs.x.ai/grok/connectors/custom-mcp-tunneling)). O ELO roda só na sua máquina e não abre porta de rede, de propósito: expô-lo por um túnel deixaria a sua memória acessível de fora.
+
+</details>
+
+Mais opções de cada ferramenta (arquivos por projeto, exportação de regras, eventos dos ganchos): [Integrações](docs/INTEGRACOES.pt-BR.md).
 
 ## Comandos mais usados
 
