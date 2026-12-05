@@ -50,7 +50,11 @@ fn items_round_trip_from_the_store_and_feed_the_selector() {
     assert_eq!(items[0].status, Status::Active);
     assert_eq!(items[0].triggers.keywords, ["release"]);
 
-    let config = Config::parse("[workspace]\nbudget_bytes = 9000\n", dir.path()).expect("cfg");
+    let config = Config::parse(
+        "[workspace]\nbudget_bytes = 9000\n[hook]\npointer_min_score = 0\n",
+        dir.path(),
+    )
+    .expect("cfg");
     let fx = live_fixture(dir.path(), config, items);
     let ev: Event = serde_json::from_value(serde_json::json!({
         "id": "e1", "event_type": "prompt", "session_id": "s", "family": "f", "event_seq": 1,

@@ -155,3 +155,16 @@ fn hook_summary_limit_defaults_and_can_be_disabled() {
     }
     assert!(parse("[hook]\nfull_max_bytes = -1").is_err());
 }
+
+#[test]
+fn hook_repeat_and_pointer_settings() {
+    let config = parse("").unwrap();
+    assert!(config.hook.law_titles_on_repeat);
+    assert_eq!(config.hook.pointer_min_score, 0.7);
+    let config = parse("[hook]\nlaw_titles_on_repeat=false\npointer_min_score=0").unwrap();
+    assert!(!config.hook.law_titles_on_repeat);
+    assert_eq!(config.hook.pointer_min_score, 0.0);
+    for value in ["-0.1", "1.1", "nan"] {
+        assert!(parse(&format!("[hook]\npointer_min_score={value}")).is_err());
+    }
+}

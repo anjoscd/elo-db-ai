@@ -22,7 +22,7 @@ fn an_agent_item_the_owner_rated_bad_becomes_a_pointer() {
         let store = Store::create(dir.path()).unwrap();
         std::fs::write(
             dir.path().join("elo.toml"),
-            "[workspace]\nfull_min_score = 0\n",
+            "[workspace]\nfull_min_score = 0\n[hook]\npointer_min_score = 0\n",
         )
         .unwrap();
         store
@@ -79,7 +79,11 @@ fn hook_event(
 
 fn setup_candidate(dir: &std::path::Path) -> Store {
     let store = Store::create(dir).unwrap();
-    std::fs::write(dir.join("elo.toml"), "[workspace]\nfull_min_score = 0\n").unwrap();
+    std::fs::write(
+        dir.join("elo.toml"),
+        "[workspace]\nfull_min_score = 0\n[hook]\npointer_min_score = 0\n",
+    )
+    .unwrap();
     for (id, origin) in [("R", "agent"), ("U", "user")] {
         store
             .insert_item(&NewItem {

@@ -30,16 +30,233 @@ pub struct Caller {
     pub who: String,
 }
 
+#[derive(Debug, Serialize)]
+pub struct MemoryMatch {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub reason: String,
+}
+
 #[derive(Debug, Default, Serialize)]
 pub struct DiffReport {
     pub base: String,
     pub files: Vec<String>,
     pub changed: Vec<Changed>,
     pub callers: Vec<Caller>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory: Option<Vec<MemoryMatch>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_unavailable: Option<String>,
     /// Changed files the map cannot read (language not supported).
     pub unsupported: Vec<String>,
     /// Changed files that could not be read, with the reason.
     pub unread: Vec<String>,
+}
+
+fn distinctive_symbol(name: &str) -> bool {
+    name.contains("::")
+        || (name.chars().all(|c| c.is_alphanumeric() || c == '_')
+            && crate::identifiers::parts(name)
+                .iter()
+                .filter(|part| part.chars().any(char::is_alphabetic))
+                .count()
+                >= 2)
+}
+
+/// Markdown inline code spans of one text (CommonMark, simplified): a run of backticks opens
+/// a span closed by a run of the same length on the same line. A run of three or more at the
+/// start of a line (up to three spaces before it) opens a fenced block instead, closed by a run
+/// at least as long at the start of a line with only spaces or tabs after it, or by the end of
+/// the text; its content is never read. Tilde fences (`~~~`) hide their content the same way.
+/// A backtick escaped by an odd number of backslashes is plain text, and so is an unclosed run.
+fn inline_code(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let run_at = |i: usize| bytes[i..].iter().take_while(|&&b| b == b'`').count();
+    let escaped = |i: usize| bytes[..i].iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1;
+    let mut spans = Vec::new();
+    let mut i = 0;
+    // Start of the line holding `k`, if only up to three spaces come before `k` on it.
+    let fence_indent = |k: usize| {
+        let from = bytes[..k]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |p| p + 1);
+        k - from <= 3 && bytes[from..k].iter().all(|&b| b == b' ')
+    };
+    while i < bytes.len() {
+        // A tilde fence (~~~) is a code block too: skip it up to a closing line of at least as
+        // many tildes followed only by spaces or tabs, or to the end of the text.
+        if bytes[i] == b'~' && fence_indent(i) {
+            let n = bytes[i..].iter().take_while(|&&b| b == b'~').count();
+            if n >= 3 {
+                let mut line = bytes[i..]
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map(|p| i + p + 1);
+                let mut next = None;
+                while let Some(k) = line {
+                    let content = bytes[k..].iter().position(|&b| b != b' ').map(|p| k + p);
+                    let end = bytes[k..]
+                        .iter()
+                        .position(|&b| b == b'\n')
+                        .map_or(bytes.len(), |p| k + p);
+                    if let Some(c) = content.filter(|&c| c - k <= 3 && c < end) {
+                        let m = bytes[c..end].iter().take_while(|&&b| b == b'~').count();
+                        if m >= n
+                            && bytes[c + m..end]
+                                .iter()
+                                .all(|&b| b == b' ' || b == b'\t' || b == b'\r')
+                        {
+                            next = Some(end);
+                            break;
+                        }
+                    }
+                    line = (end < bytes.len()).then_some(end + 1);
+                }
+                match next {
+                    Some(end) => {
+                        i = end;
+                        continue;
+                    }
+                    None => break,
+                }
+            }
+            i += n;
+            continue;
+        }
+        if bytes[i] != b'`' || escaped(i) {
+            i += 1;
+            continue;
+        }
+        let n = run_at(i);
+        // CommonMark: three or more backticks open a fence only at the start of a line;
+        // elsewhere any run opens an inline span closed on the same line.
+        let fence = n >= 3 && fence_indent(i);
+        let start = i + n;
+        let mut j = start;
+        let mut close = None;
+        while j < bytes.len() {
+            if bytes[j] == b'`' {
+                let m = run_at(j);
+                // A fence closes only with a run at the start of a line (CommonMark: up to
+                // three spaces before it); inside the block a backslash is plain text.
+                let line_start = || {
+                    let before = &bytes[..j];
+                    let from = before
+                        .iter()
+                        .rposition(|&b| b == b'\n')
+                        .map_or(0, |p| p + 1);
+                    j - from <= 3 && before[from..].iter().all(|&b| b == b' ')
+                };
+                // ...and with nothing but spaces or tabs after it on that line.
+                let line_end = || {
+                    bytes[j + m..]
+                        .iter()
+                        .take_while(|&&b| b != b'\n')
+                        .all(|&b| b == b' ' || b == b'\t' || b == b'\r')
+                };
+                if (!fence && m == n) || (fence && m >= n && line_start() && line_end()) {
+                    close = Some((j, m));
+                    break;
+                }
+                j += m;
+            } else {
+                if !fence && bytes[j] == b'\n' {
+                    break;
+                }
+                j += 1;
+            }
+        }
+        match close {
+            Some((end, m)) => {
+                if !fence {
+                    spans.push(text[start..end].trim());
+                }
+                i = end + m;
+            }
+            // An unclosed fence runs to the end of the text.
+            None if fence => break,
+            None => i = start,
+        }
+    }
+    spans
+}
+
+fn memory(root: &Path, report: &DiffReport) -> Result<Vec<MemoryMatch>, crate::store::StoreError> {
+    let store = crate::store::Store::open_read_only(root)?;
+    let mut statement = store.conn.prepare(
+        "SELECT id, kind, title, body, triggers FROM items
+         WHERE status = 'active' AND (expires_at IS NULL OR expires_at > ?1)
+         ORDER BY CASE kind WHEN 'law' THEN 0 WHEN 'rule' THEN 1
+         WHEN 'decision' THEN 2 WHEN 'note' THEN 3 ELSE 4 END, id",
+    )?;
+    let rows = statement.query_map([crate::store::now_seconds()], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+        ))
+    })?;
+    let mut matches = Vec::new();
+    for row in rows {
+        let (id, kind, title, body, triggers) = row?;
+        let triggers = serde_json::from_str::<crate::bench::fixture::Triggers>(&triggers).ok();
+        let text = format!("{title}\n{body}");
+        let cited: Vec<_> = text
+            .split(|c: char| c.is_whitespace() || "`\"'()[]{}<>,;".contains(c))
+            .map(|w| {
+                let w = w.trim_end_matches(['.', ':', '!']);
+                w.strip_prefix("./").unwrap_or(w)
+            })
+            .filter(|w| crate::maintain::code_path(w))
+            .collect();
+        let reason = report
+            .files
+            .iter()
+            .find_map(|file| {
+                if triggers.as_ref().is_some_and(|t| {
+                    t.paths
+                        .iter()
+                        .any(|pattern| crate::bench::elo_selector::path_matches(pattern, file))
+                }) {
+                    Some(format!("path trigger: {file}"))
+                } else if cited
+                    .iter()
+                    .any(|path| crate::cue::ends_with_component(file, path))
+                {
+                    Some(format!("file citation: {file}"))
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                // Only exact inline-code names count; prose and common names are too noisy.
+                [title.as_str(), body.as_str()]
+                    .into_iter()
+                    .flat_map(inline_code)
+                    .find_map(|name| {
+                        report
+                            .changed
+                            .iter()
+                            .find(|entity| entity.name == name && distinctive_symbol(name))
+                            .map(|entity| {
+                                format!("symbol citation: {} ({})", entity.name, entity.file)
+                            })
+                    })
+            });
+        if let Some(reason) = reason {
+            matches.push(MemoryMatch {
+                id,
+                kind,
+                title,
+                reason,
+            });
+        }
+    }
+    Ok(matches)
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, MapError> {
@@ -361,6 +578,10 @@ pub fn diff(root: &Path, cwd: &Path, base: &str, depth: usize) -> Result<DiffRep
             who,
         })
         .collect();
+    match memory(&root, &report) {
+        Ok(items) => report.memory = Some(items),
+        Err(error) => report.memory_unavailable = Some(format!("memory omitted: {error}")),
+    }
     Ok(report)
 }
 
@@ -401,6 +622,24 @@ pub fn print(
             writeln!(out, "  {} <- {}:{} {}", c.of, c.file, c.line, c.who)?;
         }
     }
+    if let Some(items) = &report.memory {
+        writeln!(
+            out,
+            "memory: {} total (showing {})",
+            items.len(),
+            items.len().min(20)
+        )?;
+        for item in items.iter().take(20) {
+            writeln!(
+                out,
+                "  {} [{}] {} — {}",
+                item.id, item.kind, item.title, item.reason
+            )?;
+        }
+    }
+    if let Some(reason) = &report.memory_unavailable {
+        writeln!(out, "{reason}")?;
+    }
     if !report.unread.is_empty() {
         writeln!(out, "not read: {}", report.unread.join(", "))?;
     }
@@ -412,4 +651,151 @@ pub fn print(
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{NewItem, Store};
+
+    #[test]
+    fn memory_uses_component_suffixes_and_exact_path_triggers() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::create(dir.path()).unwrap();
+        for (id, body) in [
+            ("suffix", "See ./src/user.rs."),
+            ("boundary", "See rc/user.rs"),
+            ("absolute", "See /src/user.rs"),
+            ("alternative", "See lib.rs/user.rs"),
+            ("trigger", "No citation"),
+        ] {
+            store
+                .insert_item(&NewItem {
+                    id,
+                    kind: "note",
+                    scope: "global",
+                    title: id,
+                    body,
+                    origin: "user",
+                })
+                .unwrap();
+        }
+        store
+            .conn
+            .execute(
+                "UPDATE items SET triggers = ?1 WHERE id = 'trigger'",
+                [r#"{"paths":["project/src/user.rs"],"keywords":[],"always":false}"#],
+            )
+            .unwrap();
+        let mut report = DiffReport {
+            files: vec!["project/src/user.rs".into()],
+            ..DiffReport::default()
+        };
+        let items = memory(dir.path(), &report).unwrap();
+        assert_eq!(
+            items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            ["suffix", "trigger"]
+        );
+        report.files = vec!["other/src/user.rs".into()];
+        let items = memory(dir.path(), &report).unwrap();
+        assert_eq!(
+            items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            ["suffix"]
+        );
+    }
+
+    #[test]
+    fn fenced_blocks_are_not_symbol_citations() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::create(dir.path()).unwrap();
+        for (id, body) in [
+            ("fenced", "Example:\n```\nparse_user\n```\nend"),
+            (
+                "fenced_lang",
+                "```rust\nlet x = 1;\n```\n`parse_user` is the one",
+            ),
+            ("inline", "Call `parse_user` first."),
+        ] {
+            store
+                .insert_item(&NewItem {
+                    id,
+                    kind: "note",
+                    scope: "global",
+                    title: id,
+                    body,
+                    origin: "user",
+                })
+                .unwrap();
+        }
+        let report = DiffReport {
+            files: vec!["src/user.rs".into()],
+            changed: vec![Changed {
+                name: "parse_user".into(),
+                file: "src/user.rs".into(),
+                line: 1,
+                kind: "function",
+                how: "changed",
+            }],
+            ..DiffReport::default()
+        };
+        let items = memory(dir.path(), &report).unwrap();
+        assert_eq!(
+            items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            ["fenced_lang", "inline"]
+        );
+    }
+
+    #[test]
+    fn inline_code_spans_follow_markdown_runs() {
+        assert_eq!(inline_code("a `x` b ``y`` c"), ["x", "y"]);
+        assert_eq!(inline_code("```\nparse_user\n```\n`z`"), ["z"]);
+        assert_eq!(
+            inline_code("unclosed ` then `w`"),
+            [" then "].map(str::trim)
+        );
+        assert_eq!(inline_code("``a`b``"), ["a`b"]);
+        assert!(inline_code("`line\nbreak`").is_empty());
+        // A fence closes with a run at least as long; an unclosed fence hides the rest.
+        assert_eq!(inline_code("```\n`a`\n````\n`b`"), ["b"]);
+        assert!(inline_code("```\n`parse_user`\nno close").is_empty());
+        // An escaped or mid-line run does not close a fence.
+        assert!(inline_code("```\n\\```\n`parse_user`\n```").is_empty());
+        assert!(inline_code("```\nx ``` `parse_user`\n```").is_empty());
+        // A run followed by text (an info string) opens nothing and closes nothing.
+        assert!(inline_code("```text\nexample\n```rust\n`parse_user`\n```").is_empty());
+        assert_eq!(inline_code("```\nx\n```  \n`after`"), ["after"]);
+        // Tilde fences hide their content the same way.
+        assert_eq!(inline_code("~~~\n`parse_user`\n~~~\n`after`"), ["after"]);
+        assert!(inline_code("~~~~\n`a`\n~~~\n`b`").is_empty());
+        assert_eq!(inline_code("not ~~~ a fence `x`"), ["x"]);
+        // Mid-line, three backticks are an inline span, not a fence.
+        assert_eq!(inline_code("Call ```parse_user``` now."), ["parse_user"]);
+        // CRLF line endings close fences too.
+        assert_eq!(
+            inline_code("~~~\r\n`a`\r\n~~~\r\nUse `parse_user`"),
+            ["parse_user"]
+        );
+        assert_eq!(
+            inline_code("```\r\n`a`\r\n```\r\nUse `parse_user`"),
+            ["parse_user"]
+        );
+        // Inside a span a backslash is plain text: the span closes at the next backtick, and
+        // the lone backtick left over opens nothing.
+        assert_eq!(inline_code("`ignore\\`parse_user`"), ["ignore\\"]);
+        // CommonMark: the backslash escapes one backtick; the rest is a real span.
+        assert_eq!(inline_code("\\``parse_user`"), ["parse_user"]);
+        // Escaped backticks are text; an even number of backslashes does not escape.
+        assert!(inline_code("see \\`parse_user\\` here").is_empty());
+        assert_eq!(inline_code("path\\\\`x`"), ["x"]);
+    }
+
+    #[test]
+    fn symbols_require_distinctive_names() {
+        for name in ["parseUser", "parse_user", "HTTPServer", "module::run"] {
+            assert!(distinctive_symbol(name), "{name}");
+        }
+        for name in ["run", "User", "_run", "run_", "v2", "two words"] {
+            assert!(!distinctive_symbol(name), "{name}");
+        }
+    }
 }

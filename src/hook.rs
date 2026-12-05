@@ -48,7 +48,15 @@ struct Session {
     /// event_seq of the last real prompt: its deliveries are scored against the answer.
     #[serde(default)]
     last_prompt_seq: u64,
+    /// Ranking usage evidence and when it was read: the aggregate is reused for
+    /// `RANKING_CACHE_SECS`, since its 30-day windows move slowly.
+    #[serde(default)]
+    /// `None` inside means the tables were unavailable: that read is also reused.
+    ranking_evidence: Option<(i64, Option<crate::ranking::Evidence>)>,
 }
+
+/// How long a session reuses the ranking usage evidence.
+const RANKING_CACHE_SECS: i64 = 600;
 
 /// Bytes read from the end of the transcript: enough for the last answer, cheap on the hook.
 const TRANSCRIPT_TAIL: u64 = 512 * 1024;
@@ -607,14 +615,57 @@ fn run(root: &Path, event_name: &str, input: &HookInput) -> Result<Option<String
             let mut items = load_items(&store).map_err(|e| e.to_string())?;
             items.retain(|item| deliverable(item, Utc::now()));
             let seq = i64::try_from(session.seq).unwrap_or(i64::MAX);
-            let recent = recently_delivered(&store, &input.session_id, seq)?;
+            let config = config_for(root, &found)?;
+            let mut recent = recently_delivered(&store, &input.session_id, seq)?;
+            // Title lines are not injection rows: their window lives in the session state. It
+            // only holds while titles are on and the law is still the version delivered in full.
+            if config.hook.law_titles_on_repeat {
+                recent.extend(
+                    session
+                        .state
+                        .law_titled
+                        .iter()
+                        .filter(|(_, at)| {
+                            session.seq.saturating_sub(**at) < crate::cue::DEDUP_WINDOW
+                        })
+                        .filter(|(id, _)| {
+                            items.iter().any(|item| {
+                                &item.id == *id
+                                    && session.state.law_full.get(*id)
+                                        == Some(&crate::bench::selector::law_version(item))
+                            })
+                        })
+                        .map(|(id, _)| id.clone()),
+                );
+            }
+            // A law that changed since its full delivery is never held back by the window,
+            // whichever record (injection row or title) put it there.
+            recent.retain(|id| {
+                !items.iter().any(|item| {
+                    &item.id == id
+                        && item.kind == crate::bench::fixture::Kind::Law
+                        && session
+                            .state
+                            .law_full
+                            .get(id)
+                            .is_some_and(|v| v != &crate::bench::selector::law_version(item))
+                })
+            });
             let nonce = u64::from_le_bytes(
                 crate::store::now_seconds()
                     .wrapping_mul(0x9e37_79b9)
                     .wrapping_add(seq)
                     .to_le_bytes(),
             );
-            if let Some(cue) = crate::cue::select(&touches.paths, &items, &recent, &ev.id, nonce) {
+            let empty = Default::default();
+            let law_full = if config.hook.law_titles_on_repeat {
+                &session.state.law_full
+            } else {
+                &empty
+            };
+            if let Some(cue) =
+                crate::cue::select(&touches.paths, &items, &recent, &ev.id, nonce, law_full)
+            {
                 let ids: Vec<(&str, Mode)> =
                     cue.ids.iter().map(|i| (i.as_str(), Mode::Full)).collect();
                 store
@@ -626,6 +677,18 @@ fn run(root: &Path, event_name: &str, input: &HookInput) -> Result<Option<String
                         &cue.ids,
                     )
                     .map_err(|e| e.to_string())?;
+                for item in items.iter().filter(|i| {
+                    cue.ids.contains(&i.id) && i.kind == crate::bench::fixture::Kind::Law
+                }) {
+                    session.state.served.insert(item.id.clone());
+                    session
+                        .state
+                        .law_full
+                        .insert(item.id.clone(), crate::bench::selector::law_version(item));
+                }
+                for id in &cue.titles {
+                    session.state.law_titled.insert(id.clone(), session.seq);
+                }
                 output = Some(cue.rendered);
             }
         }
@@ -669,6 +732,27 @@ fn run(root: &Path, event_name: &str, input: &HookInput) -> Result<Option<String
             for item in &mut items {
                 item.candidacy = candidacies.remove(&item.id).unwrap_or_default();
             }
+        }
+        let now = crate::store::now_seconds();
+        let mut adjustments = if config.ranking.enabled() {
+            let fresh = session
+                .ranking_evidence
+                .as_ref()
+                .is_some_and(|(at, _)| (0..RANKING_CACHE_SECS).contains(&(now - at)));
+            if !fresh {
+                session.ranking_evidence = Some((now, crate::ranking::evidence(&store, now)));
+            }
+            match &session.ranking_evidence {
+                Some((_, Some(evidence))) => {
+                    crate::ranking::adjust(&items, &config.ranking, evidence, now)
+                }
+                _ => Default::default(),
+            }
+        } else {
+            Default::default()
+        };
+        for item in &mut items {
+            item.ranking = adjustments.remove(&item.id).unwrap_or_default();
         }
         let mut fx = live_fixture(root, config.clone(), items);
         // The user's own word counts: only real prompts are read and counted. Counting

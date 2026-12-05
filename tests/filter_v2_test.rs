@@ -5,8 +5,17 @@ use elo_ctx::{
         selector::{render, Selector, SessionState},
     },
     config::Config,
-    live::live_fixture,
 };
+
+// Isolate the existing packing policies from the real-mode pointer threshold.
+fn live_fixture(
+    root: &std::path::Path,
+    mut config: Config,
+    items: Vec<Item>,
+) -> elo_ctx::bench::fixture::Fixture {
+    config.hook.pointer_min_score = 0.0;
+    elo_ctx::live::live_fixture(root, config, items)
+}
 
 fn item() -> Item {
     serde_json::from_value(serde_json::json!({
@@ -575,7 +584,8 @@ fn hook_stats_and_explain_observe_unused_demotion() {
     let config_path = dir.path().join("elo.toml");
     let original_config = std::fs::read_to_string(&config_path)
         .unwrap()
-        .replace("[workspace]", "[workspace]\nfull_min_score = 0");
+        .replace("[workspace]", "[workspace]\nfull_min_score = 0")
+        + "\n[hook]\npointer_min_score = 0\n";
     std::fs::write(
         &config_path,
         original_config.replace("[workspace]", "[workspace]\ndemote_unused_min = 0"),

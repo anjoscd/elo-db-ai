@@ -64,6 +64,8 @@ pub struct Item {
     pub usage_window: crate::stats::UsageWindow,
     #[serde(skip_deserializing)]
     pub candidacy: crate::stats::Candidacy,
+    #[serde(skip_deserializing)]
+    pub ranking: crate::ranking::Adjustment,
 }
 
 #[derive(Debug, Clone, Deserialize)]

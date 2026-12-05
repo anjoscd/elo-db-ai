@@ -12,6 +12,11 @@ pub trait Selector {
 pub struct SessionState {
     pub served: BTreeSet<String>,
     #[serde(default)]
+    pub law_full: BTreeMap<String, String>,
+    /// Laws last sent as a title line by the pre-tool cue, with the event_seq.
+    #[serde(default)]
+    pub law_titled: BTreeMap<String, u64>,
+    #[serde(default)]
     pub recent_prompts: Vec<String>,
     /// Files touched in this session, with the event_seq of the last touch.
     pub touched: Vec<(String, u64)>,
@@ -25,6 +30,8 @@ impl SessionState {
     pub fn begin_event(&mut self, ev: &Event) {
         if matches!(ev.event_type.as_str(), "compaction" | "session-start") {
             self.served.clear();
+            self.law_full.clear();
+            self.law_titled.clear();
             self.pointed.clear();
             self.touched.clear();
             // The topic survives a compaction; only a new session forgets it.
@@ -40,6 +47,9 @@ impl SessionState {
 
     pub fn record(&mut self, ev: &Event, selection: &Selection) {
         self.served.extend(selection.full_ids.iter().cloned());
+        for (id, updated) in &selection.law_versions {
+            self.law_full.insert(id.clone(), updated.clone());
+        }
         for id in &selection.pointer_ids {
             self.pointed.insert(id.clone(), ev.event_seq);
         }
@@ -50,6 +60,7 @@ impl SessionState {
 pub struct Selection {
     pub shadow: Option<crate::shadow::ShadowDecision>,
     pub full_ids: Vec<String>,
+    pub law_versions: BTreeMap<String, String>,
     pub path_ids: Vec<String>,
     pub pointer_ids: Vec<String>,
     pub used_bytes: usize,
@@ -64,6 +75,7 @@ impl Selection {
     pub fn new(fx: &Fixture, ev: &Event, full_ids: Vec<String>, pointer_ids: Vec<String>) -> Self {
         let mut selection = Self {
             full_ids,
+            law_versions: BTreeMap::new(),
             path_ids: vec![],
             pointer_ids,
             used_bytes: 0,
@@ -262,6 +274,25 @@ pub(crate) fn render_content(fx: &Fixture, selection: &Selection, real: bool) ->
         content.push_str(&format!("{}\n", escape(line)));
     }
     content
+}
+
+pub(crate) fn law_version(item: &super::fixture::Item) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for value in [&item.scope, &item.title, &item.body, &item.updated_at] {
+        hash.update(value.len().to_le_bytes());
+        hash.update(value.as_bytes());
+    }
+    format!("{:x}", hash.finalize())
+}
+
+pub(crate) fn law_title(title: &str, scope: &str, id: &str) -> String {
+    format!(
+        "{} (full: elo context {} --ids {})",
+        inline(title),
+        inline(scope),
+        inline(id)
+    )
 }
 
 #[cfg(test)]

@@ -5,9 +5,18 @@ use elo_ctx::{
         selector::{render, Selection, Selector, SessionState},
     },
     config::Config,
-    live::live_fixture,
 };
 use std::path::Path;
+// Isolate the existing packing policies from the real-mode pointer threshold.
+fn live_fixture(
+    root: &std::path::Path,
+    mut config: Config,
+    items: Vec<Item>,
+) -> elo_ctx::bench::fixture::Fixture {
+    config.hook.pointer_min_score = 0.0;
+    elo_ctx::live::live_fixture(root, config, items)
+}
+
 fn note(n: usize) -> Item {
     serde_json::from_value(serde_json::json!({
         "id":format!("n{n:02}"), "kind":if n.is_multiple_of(2) {"note"} else {"decision"}, "scope":"global", "title":"Título é & \" <elo ".repeat(8),

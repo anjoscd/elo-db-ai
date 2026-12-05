@@ -496,8 +496,16 @@ fn finalize_pointers(
         let score = score_of.get(id.as_str()).copied().unwrap_or_else(|| {
             let matches = cross_score_of.get(id.as_str()).copied().unwrap_or(0);
             fallback_score(item, matches, now)
+                + if fx.config.ranking.enabled() {
+                    item.ranking.total()
+                } else {
+                    0.0
+                }
         });
-        candidates.push((id, score, order));
+        // Ranking penalties can push a score below zero: zero still means no filter.
+        if fx.config.hook.pointer_min_score == 0.0 || score >= fx.config.hook.pointer_min_score {
+            candidates.push((id, score, order));
+        }
     }
     // Highest score first; ties keep the original order (stable by input index).
     candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
@@ -897,9 +905,6 @@ impl Selector for E1 {
             if boost {
                 boosted.push((score, W_PROXIMITY * 0.2 + rest, item.id.clone()));
             }
-            if !path_hit && score < fx.config.workspace.full_min_score {
-                indexed.insert(item.id.clone());
-            }
             if score >= fx.config.workspace.min_score {
                 scored.push((score, item));
             }
@@ -909,13 +914,27 @@ impl Selector for E1 {
         // extra global never takes a slot and is then dropped. The rest keep their plain score.
         boosted.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
         for (_, plain, id) in boosted.iter().skip(MAX_PROMOTED_GLOBALS) {
-            if *plain < fx.config.workspace.full_min_score {
-                indexed.insert(id.clone());
-            }
             if *plain < fx.config.workspace.min_score {
                 scored.retain(|(_, item)| item.id != *id);
             } else if let Some(entry) = scored.iter_mut().find(|(_, item)| item.id == *id) {
                 entry.0 = *plain;
+            }
+        }
+
+        // Keep the original ranking for the abstention gate and its telemetry.
+        let mut raw_scored = scored.clone();
+        raw_scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
+        for (score, item) in &mut scored {
+            if ev.allowed_scopes.is_empty() && fx.config.ranking.enabled() {
+                *score += item.ranking.total();
+            }
+            let path_hit = item
+                .triggers
+                .paths
+                .iter()
+                .any(|p| touched.iter().any(|t| path_matches(p, t)));
+            if !path_hit && *score < fx.config.workspace.full_min_score {
+                indexed.insert(item.id.clone());
             }
         }
 
@@ -924,13 +943,18 @@ impl Selector for E1 {
         let fits = |ids: &[String], ptr: &[String]| {
             Selection::new(fx, ev, ids.to_vec(), ptr.to_vec()).used_bytes <= budget
         };
-        // Laws first; a law already delivered this session is not repeated (SPEC §4.4).
-        // In real mode the one-line reminder is also dropped to avoid pointer noise; the
-        // law returns in full after the next compaction/session-start.
+        // Served laws stay silent in real prompts until compaction or session-start.
         laws.sort_by(|a, b| a.id.cmp(&b.id));
         let mut law_reminders: Vec<String> = Vec::new();
         for law in laws {
-            if state.served.contains(&law.id) {
+            // In real mode a law is skipped only while it is the version delivered in full; a
+            // missing version (a session saved by an older release) counts as changed.
+            let unchanged = !ev.allowed_scopes.is_empty()
+                || state
+                    .law_full
+                    .get(&law.id)
+                    .is_some_and(|version| version == &super::selector::law_version(law));
+            if state.served.contains(&law.id) && unchanged {
                 if !ev.allowed_scopes.is_empty() {
                     // Benchmark mode keeps the legacy reminder line.
                     law_reminders.push(law.id.clone());
@@ -1019,11 +1043,23 @@ impl Selector for E1 {
                 .filter(|(_, i)| layer(i) == idx && is_note(i))
                 .map(|(_, i)| *i)
                 .collect();
-            // Recency only orders notes inside their own layer.
+            // Notes keep their legacy recency order; in real mode the ranking adjustment comes
+            // first, so with every adjustment at zero the order is exactly the legacy one.
+            let adjust = |item: &Item| {
+                if ev.allowed_scopes.is_empty() && fx.config.ranking.enabled() {
+                    item.ranking.total()
+                } else {
+                    0.0
+                }
+            };
             notes.sort_by(|a, b| {
-                DateTime::parse_from_rfc3339(&b.updated_at)
-                    .ok()
-                    .cmp(&DateTime::parse_from_rfc3339(&a.updated_at).ok())
+                adjust(b)
+                    .total_cmp(&adjust(a))
+                    .then_with(|| {
+                        DateTime::parse_from_rfc3339(&b.updated_at)
+                            .ok()
+                            .cmp(&DateTime::parse_from_rfc3339(&a.updated_at).ok())
+                    })
                     .then_with(|| a.id.cmp(&b.id))
             });
             let mut note_pointers = Vec::new();
@@ -1187,7 +1223,7 @@ impl Selector for E1 {
                 .any(|p| touched.iter().any(|t| path_matches(p, t)))
         };
         // Path scores and always-only rules are not evidence from the prompt.
-        let mut candidates = scored
+        let mut candidates = raw_scored
             .iter()
             .filter(|(_, item)| !path_hit(item) && keyword_matches(item, &matching_text) > 0);
         let best = candidates.next();
@@ -1237,6 +1273,12 @@ impl Selector for E1 {
             })
             .map(|item| item.id.clone())
             .collect();
+        selection.law_versions = fx
+            .items
+            .iter()
+            .filter(|item| item.kind == Kind::Law && selection.full_ids.contains(&item.id))
+            .map(|item| (item.id.clone(), super::selector::law_version(item)))
+            .collect();
         selection
     }
 }
@@ -1244,6 +1286,129 @@ impl Selector for E1 {
 #[cfg(test)]
 mod tests {
     use super::{has_word, prose, safe_relative, under};
+
+    #[test]
+    fn notes_keep_recency_order_when_adjustments_are_equal() {
+        let (mut fx, ev) = prompt_fixture();
+        let mut base = fx.items[0].clone();
+        base.kind = Kind::Note;
+        base.triggers.paths = vec!["src/*".into()];
+        base.scope = "global".into();
+        fx.items = [
+            ("old", "2025-01-01T00:00:00Z"),
+            ("new", "2026-12-01T00:00:00Z"),
+        ]
+        .into_iter()
+        .map(|(id, at)| {
+            let mut item = base.clone();
+            item.id = id.into();
+            item.updated_at = at.into();
+            item
+        })
+        .collect();
+        fx.config.workspace.full_notes_max = 1;
+        fx.config.workspace.full_min_score = 0.0;
+        let pick = |fx: &Fixture| {
+            let mut state = SessionState::default();
+            state.touched.push(("src/main.rs".into(), ev.event_seq));
+            E1.select(fx, &ev, &mut state).full_ids
+        };
+        assert_eq!(pick(&fx), vec!["new"]);
+        // A recency bonus on the newer note never hands the slot to the older one.
+        fx.items[1].ranking.recent_bonus = 0.03;
+        assert_eq!(pick(&fx), vec!["new"]);
+        fx.items[0].ranking.use_bonus = 0.05;
+        assert_eq!(pick(&fx), vec!["old"]);
+    }
+
+    #[test]
+    fn ranking_orders_decisions_and_path_notes_before_packing() {
+        for kind in [Kind::Decision, Kind::Note] {
+            let (mut fx, ev) = prompt_fixture();
+            let mut base = fx.items[0].clone();
+            base.kind = kind;
+            base.triggers.paths = vec!["src/*".into()];
+            base.scope = "global".into();
+            fx.items = (0..2)
+                .map(|n| {
+                    let mut item = base.clone();
+                    item.id = format!("n{n}");
+                    item
+                })
+                .collect();
+            fx.config.workspace.full_notes_max = 1;
+            fx.config.workspace.full_min_score = 0.0;
+            let mut state = SessionState::default();
+            state.touched.push(("src/main.rs".into(), ev.event_seq));
+            fx.items[1].ranking.use_bonus = 0.05;
+            let selected = E1.select(&fx, &ev, &mut state);
+            assert_eq!(selected.full_ids, vec!["n1"]);
+        }
+    }
+
+    #[test]
+    fn ranking_changes_order_and_full_threshold_but_not_gates_or_benchmarks() {
+        let (mut fx, mut ev) = prompt_fixture();
+        let mut base = fx.items[0].clone();
+        base.kind = Kind::Rule;
+        base.triggers.always = true;
+        base.triggers.keywords = vec!["ranking".into()];
+        base.scope = "global".into();
+        base.body = "A short rule.".into();
+        fx.items = (0..3)
+            .map(|n| {
+                let mut item = base.clone();
+                item.id = format!("r{n}");
+                item
+            })
+            .collect();
+        ev.prompt = Some("ranking".into());
+        fx.config.workspace.full_min_score = 0.0;
+        let select = |fx: &Fixture, ev: &Event| E1.select(fx, ev, &mut SessionState::default());
+        let baseline = select(&fx, &ev);
+        fx.items[2].ranking.use_bonus = 0.05;
+        fx.items[0].ranking.unused_penalty = 0.05;
+        let adjusted = select(&fx, &ev);
+        assert_eq!(adjusted.full_ids, vec!["r2", "r1", "r0"]);
+        assert_eq!(
+            adjusted.shadow.as_ref().unwrap().top,
+            baseline.shadow.as_ref().unwrap().top
+        );
+        let raw = baseline.shadow.as_ref().unwrap().top;
+        fx.config.workspace.full_min_score = raw + 0.025;
+        let threshold = select(&fx, &ev);
+        assert_eq!(threshold.full_ids, vec!["r2"]);
+        fx.config.workspace.abstain_below = raw + 0.025;
+        assert!(select(&fx, &ev).shadow.unwrap().abstained);
+        fx.config.workspace.abstain_below = 0.0;
+        fx.config.workspace.min_score = raw + 0.025;
+        assert!(select(&fx, &ev).full_ids.is_empty());
+        fx.config.workspace.min_score = 0.0;
+        fx.config.workspace.full_min_score = 0.0;
+        fx.config.ranking = crate::config::Ranking {
+            use_bonus: 0.0,
+            unused_penalty: 0.0,
+            recent_bonus: 0.0,
+        };
+        assert_eq!(select(&fx, &ev).full_ids, baseline.full_ids);
+        fx.config.ranking = Default::default();
+        ev.allowed_scopes = vec!["global".into()];
+        let benchmark = select(&fx, &ev);
+        for item in &mut fx.items {
+            item.ranking = Default::default();
+        }
+        assert_eq!(
+            render(&fx, &ev, &benchmark),
+            render(&fx, &ev, &select(&fx, &ev))
+        );
+        ev.allowed_scopes.clear();
+        fx.items[2].ranking.recent_bonus = 0.03;
+        assert_eq!(select(&fx, &ev).full_ids[0], "r2");
+        fx.items[2].kind = Kind::Law;
+        let law = select(&fx, &ev);
+        fx.items[2].ranking.recent_bonus = 0.0;
+        assert_eq!(render(&fx, &ev, &law), render(&fx, &ev, &select(&fx, &ev)));
+    }
 
     #[test]
     fn an_excerpt_longer_than_the_body_is_not_sent() {
@@ -1517,6 +1682,7 @@ mod tests {
         fx.config.workspace.min_score = 0.0;
         // These policy fixtures exercise legacy full-body packing.
         fx.config.hook.full_max_bytes = 0;
+        fx.config.hook.pointer_min_score = 0.0;
         fx.config.workspace.full_notes_max = 1;
         let note_base = fx
             .items
@@ -1944,10 +2110,66 @@ mod tests {
     }
 
     #[test]
+    fn zero_pointer_threshold_keeps_pointers_with_negative_scores() {
+        let (mut fx, ev) = note_fixture(12, false);
+        fx.config.hook.pointer_min_score = 0.0;
+        let before = E1.select(&fx, &ev, &mut SessionState::default());
+        assert!(!before.pointer_ids.is_empty());
+        for item in &mut fx.items {
+            item.ranking.unused_penalty = 5.0;
+        }
+        let penalized = E1.select(&fx, &ev, &mut SessionState::default());
+        assert_eq!(before.pointer_ids.len(), penalized.pointer_ids.len());
+    }
+
+    #[test]
+    fn pointer_threshold_filters_only_real_pointers() {
+        let (mut fx, ev) = note_fixture(12, false);
+        let before = E1.select(&fx, &ev, &mut SessionState::default());
+        assert!(!before.pointer_ids.is_empty());
+        fx.config.hook.pointer_min_score = 1.0;
+        let filtered = E1.select(&fx, &ev, &mut SessionState::default());
+        assert!(filtered.pointer_ids.is_empty());
+        assert_eq!(filtered.omitted_pointers, 0);
+        assert_eq!(before.full_ids, filtered.full_ids);
+        let mut benchmark = ev.clone();
+        benchmark.allowed_scopes.push("global".into());
+        let high = E1.select(&fx, &benchmark, &mut SessionState::default());
+        fx.config.hook.pointer_min_score = 0.0;
+        let zero = E1.select(&fx, &benchmark, &mut SessionState::default());
+        assert_eq!(
+            render(&fx, &benchmark, &high),
+            render(&fx, &benchmark, &zero)
+        );
+    }
+
+    #[test]
     fn benchmark_mode_keeps_the_old_pointer_policy() {
         let (fx, ev) = note_fixture(0, true);
         let sel = E1.select(&fx, &ev, &mut SessionState::default());
         assert_eq!(note_pointers(&sel).len(), 8);
+    }
+
+    #[test]
+    fn served_law_without_a_recorded_version_returns_in_full() {
+        let (mut fx, mut ev) = prompt_fixture();
+        fx.config.workspace.budget_bytes = 10_000;
+        let mut law = fx.items[0].clone();
+        law.id = "L1".into();
+        law.kind = Kind::Law;
+        law.scope = "global".into();
+        law.body = "law body".into();
+        law.triggers.keywords = vec!["kw".into()];
+        law.triggers.paths.clear();
+        fx.items = vec![law.clone()];
+        ev.prompt = Some("kw".into());
+        // A session saved by an older release: served, but no version kept.
+        let mut state = SessionState::default();
+        state.served.insert(law.id.clone());
+        let sel = E1.select(&fx, &ev, &mut state);
+        assert!(sel.full_ids.contains(&law.id));
+        state.record(&ev, &sel);
+        assert!(!E1.select(&fx, &ev, &mut state).full_ids.contains(&law.id));
     }
 
     #[test]
@@ -1978,10 +2200,35 @@ mod tests {
         let sel2 = E1.select(&fx, &ev, &mut state);
         assert!(!sel2.full_ids.contains(&law.id));
         assert!(!sel2.pointer_ids.contains(&law.id));
+        assert!(!render(&fx, &ev, &sel2).contains("L1:"));
+        fx.items[0].triggers.paths = vec!["src/check.rs".into()];
+        let paths = vec!["src/check.rs".into()];
+        let cue = crate::cue::select(
+            &paths,
+            &fx.items,
+            &Default::default(),
+            &ev.id,
+            0,
+            &state.law_full,
+        )
+        .unwrap();
+        assert!(cue.ids.is_empty());
+        assert!(cue.rendered.contains("(full: elo context global --ids L1)"));
         ev.event_type = "compaction".into();
         state.begin_event(&ev);
         ev.event_type = "user-prompt-submit".into();
         ev.event_seq = 3;
+        let cue = crate::cue::select(
+            &paths,
+            &fx.items,
+            &Default::default(),
+            &ev.id,
+            0,
+            &state.law_full,
+        )
+        .unwrap();
+        assert_eq!(cue.ids, vec![law.id.clone()]);
+        assert!(cue.rendered.contains("law body"));
         let sel3 = E1.select(&fx, &ev, &mut state);
         assert!(sel3.full_ids.contains(&law.id));
     }
@@ -2683,6 +2930,7 @@ mod tests {
         fx.config.workspace.min_score = 0.0;
         // These policy fixtures exercise legacy full-body packing.
         fx.config.hook.full_max_bytes = 0;
+        fx.config.hook.pointer_min_score = 0.0;
         fx.config.workspace.full_notes_max = 1;
         let (base, _) = prompt_fixture();
         let make = |id: &str, kind: Kind, scope: &str, importance: f64| {

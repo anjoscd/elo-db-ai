@@ -36,6 +36,8 @@ pub struct Plan {
     pub kinds: BTreeMap<String, String>,
     pub stale_code: Vec<StaleCode>,
     pub map_synced: bool,
+    pub law_conflicts: Vec<LawConflict>,
+    pub never_used: Vec<NeverUsed>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -44,6 +46,142 @@ pub struct StaleCode {
     pub kind: String,
     pub title: String,
     pub missing: Vec<String>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct LawConflict {
+    pub ids: [String; 2],
+    pub titles: [String; 2],
+    pub term: String,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct NeverUsed {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub sessions: i64,
+    pub last_delivery: i64,
+}
+
+/// Words before a term searched for a negation: wider windows matched unrelated clauses.
+const NEGATION_WINDOW: usize = 3;
+
+// Mixed polarity for a repeated term is ambiguous; do not guess.
+fn polarity(text: &str, term: &str) -> Option<bool> {
+    let text = text.to_lowercase().replace('’', "'");
+    let mut result = None;
+    // A negation never reaches across the end of a sentence or clause.
+    for sentence in text.split(['.', '!', '?', ';', ':', '\n']) {
+        let tokens: Vec<_> = sentence
+            .split(|c: char| !c.is_alphanumeric() && c != '\'')
+            .map(|w| w.trim_matches('\''))
+            .filter(|w| !w.is_empty())
+            .collect();
+        for (i, word) in tokens.iter().enumerate() {
+            if *word != term {
+                continue;
+            }
+            let negative = tokens[i.saturating_sub(NEGATION_WINDOW)..i]
+                .iter()
+                .any(|w| {
+                    matches!(
+                        *w,
+                        "não"
+                            | "nunca"
+                            | "jamais"
+                            | "proibido"
+                            | "sem"
+                            | "not"
+                            | "never"
+                            | "no"
+                            | "don't"
+                            | "forbidden"
+                    )
+                });
+            if result.is_some_and(|previous| previous != negative) {
+                return None;
+            }
+            result = Some(negative);
+        }
+    }
+    result
+}
+
+fn law_conflicts(
+    store: &Store,
+    now: i64,
+    replaced: &[(String, String)],
+) -> Result<Vec<LawConflict>, MaintainError> {
+    let mut stmt = store.conn.prepare("SELECT id, scope, title, body FROM items WHERE kind='law' AND status='active' AND superseded_by IS NULL AND (expires_at IS NULL OR expires_at > ?1) ORDER BY id")?;
+    let laws = stmt
+        .query_map([now], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let texts: Vec<_> = laws.iter().map(|a| format!("{}\n{}", a.2, a.3)).collect();
+    let sets: Vec<_> = texts.iter().map(|t| words(t)).collect();
+    let mut found = Vec::new();
+    for (i, a) in laws.iter().enumerate() {
+        for (j, b) in laws.iter().enumerate().skip(i + 1) {
+            if !(a.1 == b.1 || a.1 == "global" || b.1 == "global")
+                || replaced
+                    .iter()
+                    .any(|(old, new)| (old == &a.0 && new == &b.0) || (old == &b.0 && new == &a.0))
+                || similarity(&sets[i], &sets[j]) < 0.30
+            {
+                continue;
+            }
+            if let Some(term) = sets[i].intersection(&sets[j]).find(|term| {
+                term.chars().count() >= 5 && matches!((polarity(&texts[i], term), polarity(&texts[j], term)), (Some(a), Some(b)) if a != b)
+            }) {
+                found.push(LawConflict { ids: [a.0.clone(), b.0.clone()], titles: [a.2.clone(), b.2.clone()], term: term.clone() });
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn never_used(store: &Store, now: i64) -> Result<Vec<NeverUsed>, MaintainError> {
+    let has_access: bool = store.conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='item_access')",
+        [],
+        |r| r.get(0),
+    )?;
+    // The optional access table must never be created by a diagnostic.
+    let access = if has_access {
+        "AND NOT EXISTS (SELECT 1 FROM item_access x WHERE x.item_id=i.id)"
+    } else {
+        ""
+    };
+    let mut stmt = store.conn.prepare(&format!(
+        "SELECT i.id, i.kind, i.title, COUNT(DISTINCT d.session_id), MAX(d.at)
+        FROM items i JOIN injections d ON d.item_id=i.id
+        WHERE i.status='active' AND i.kind NOT IN ('law','rule')
+        AND i.created_at < ?1 AND (i.expires_at IS NULL OR i.expires_at > ?2)
+        AND d.mode IN ('full','pointer')
+        AND NOT EXISTS (SELECT 1 FROM auto_usage u WHERE u.item_id=i.id)
+        AND NOT EXISTS (SELECT 1 FROM feedback f WHERE f.item_id=i.id AND f.verdict='good')
+        AND NOT EXISTS (SELECT 1 FROM agent_feedback a WHERE a.item_id=i.id AND a.verdict='used')
+        {access} GROUP BY i.id HAVING COUNT(DISTINCT d.session_id) >= 5 ORDER BY i.id"
+    ))?;
+    let findings = stmt
+        .query_map([now - 14 * 86_400, now], |r| {
+            Ok(NeverUsed {
+                id: r.get(0)?,
+                kind: r.get(1)?,
+                title: r.get(2)?,
+                sessions: r.get(3)?,
+                last_delivery: r.get(4)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(findings)
 }
 
 /// Read the map without creating or migrating it, even when it is unavailable.
@@ -68,7 +206,7 @@ fn code_map(root: &Path) -> Option<Vec<String>> {
     Some(files)
 }
 
-fn code_path(word: &str) -> bool {
+pub(crate) fn code_path(word: &str) -> bool {
     // URLs, globs, home or absolute paths (outside the map) are too ambiguous to diagnose.
     // `..` leaves the workspace; `./` is stripped by the caller.
     if word.contains(':')
@@ -520,6 +658,8 @@ pub fn plan(store: &Store, now: i64) -> Result<Plan, MaintainError> {
         [now - USAGE_RETENTION_DAYS * 86_400],
         |r| r.get::<_, i64>(0),
     )? as usize;
+    plan.law_conflicts = law_conflicts(store, now, &plan.replaced)?;
+    plan.never_used = never_used(store, now)?;
     plan.expired.sort();
     Ok(plan)
 }
@@ -643,6 +783,33 @@ pub fn report(plan: &Plan, applied: Option<&Applied>) -> String {
             item.missing.join(", ")
         ));
     }
+    out.push_str(&format!(
+        "possible law conflicts: {}\n",
+        plan.law_conflicts.len()
+    ));
+    for conflict in &plan.law_conflicts {
+        out.push_str(&format!(
+            "  {} ({}) / {} ({}): {}\n",
+            conflict.ids[0], conflict.titles[0], conflict.ids[1], conflict.titles[1], conflict.term
+        ));
+    }
+    out.push_str(&format!(
+        "never used (suggest elo forget): {}\n",
+        plan.never_used.len()
+    ));
+    for item in plan.never_used.iter().take(30) {
+        out.push_str(&format!(
+            "  {} [{}] {}: {} sessions, last delivery {}\n",
+            item.id,
+            item.kind,
+            item.title,
+            item.sessions,
+            chrono::DateTime::<chrono::Utc>::from_timestamp(item.last_delivery, 0)
+                .map_or(item.last_delivery.to_string(), |d| d
+                    .format("%Y-%m-%d")
+                    .to_string())
+        ));
+    }
     match applied {
         None => out.push_str("nothing was changed; to apply: elo maintain --apply\n"),
         Some(a) => {
@@ -741,6 +908,8 @@ struct CatalogItem {
 
 #[derive(Debug, Default, serde::Serialize)]
 struct CatalogResponse {
+    law_conflicts: Vec<LawConflict>,
+    never_used: Vec<NeverUsed>,
     items: Vec<CatalogItem>,
     next_cursor: i64,
     stale_code: Vec<StaleCode>,
@@ -840,12 +1009,14 @@ pub fn catalog(store: &Store, cursor: i64) -> Result<String, MaintainError> {
     } else {
         -1
     };
-    let (map_synced, stale_code) = stale_code(store, now_seconds())?;
+    let diagnostics = plan(store, now_seconds())?;
     Ok(serde_json::to_string(&CatalogResponse {
         items: page,
         next_cursor,
-        stale_code,
-        map_synced,
+        stale_code: diagnostics.stale_code,
+        map_synced: diagnostics.map_synced,
+        law_conflicts: diagnostics.law_conflicts,
+        never_used: diagnostics.never_used,
     })?)
 }
 

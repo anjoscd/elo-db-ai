@@ -1341,3 +1341,115 @@ fn a_shorthand_field_pattern_hides_a_function() {
     sync(dir.path(), None).unwrap();
     assert_eq!(callers(dir.path(), "run23"), ["plain23"]);
 }
+
+#[test]
+fn diff_memory_matches_active_items_and_is_read_only() {
+    use elo_ctx::store::{NewItem, Store};
+    let dir = crate_dir();
+    git(dir.path(), &["init", "-q"]);
+    git(dir.path(), &["add", "-A"]);
+    git(dir.path(), &["commit", "-q", "-m", "base"]);
+    sync(dir.path(), None).unwrap();
+    write(dir.path(), "src/a.rs", "pub fn parse_user() {}\npub fn fetchUser() {}\npub struct UserState;\npub fn helper() {}\n");
+    let report = diff::diff(dir.path(), dir.path(), "HEAD", 1).unwrap();
+    assert!(report.memory.is_none());
+    assert!(report.memory_unavailable.is_some());
+    assert!(!dir.path().join(".elo/elo.db").exists());
+    let json = serde_json::to_value(&report).unwrap();
+    assert!(json.get("memory").is_none());
+    assert!(json["memory_unavailable"].is_string());
+
+    let store = Store::create(dir.path()).unwrap();
+    let empty = diff::diff(dir.path(), dir.path(), "HEAD", 1).unwrap();
+    assert!(empty.memory.as_ref().unwrap().is_empty());
+    for (id, kind, title, body) in [
+        ("law", "law", "Path law", "Keep the invariant"),
+        ("rule", "rule", "File rule", "See src/a.rs."),
+        ("decision", "decision", "`parse_user`", "Keep the signature"),
+        ("note", "note", "Type", "Check `UserState`"),
+        ("pitfall", "pitfall", "Camel", "Check `fetchUser`"),
+        ("unrelated", "note", "Elsewhere", "See src/other.rs"),
+        ("common", "note", "Common", "Check `helper`"),
+        ("unquoted", "note", "Bare", "parse_user"),
+        ("unclosed", "note", "Unclosed", "`parse_user"),
+        ("partial", "note", "Partial", "`parse_user_extra`"),
+        ("bare", "note", "Bare file", "a.rs"),
+        ("boundary", "note", "Boundary", "rc/a.rs"),
+        ("url", "note", "URL", "https://host/src/a.rs"),
+        ("archived", "note", "Archived", "src/a.rs"),
+        ("expired", "note", "Expired", "src/a.rs"),
+        ("elapsed", "note", "Elapsed", "src/a.rs"),
+        ("superseded", "note", "Superseded", "src/a.rs"),
+    ] {
+        store
+            .insert_item(&NewItem {
+                id,
+                kind,
+                scope: "global",
+                title,
+                body,
+                origin: "user",
+            })
+            .unwrap();
+    }
+    store.conn.execute(r#"UPDATE items SET triggers = '{"paths":["src/*"],"keywords":[],"always":false}' WHERE id = 'law'"#, []).unwrap();
+    for status in ["archived", "expired", "superseded"] {
+        store
+            .conn
+            .execute("UPDATE items SET status = ?1 WHERE id = ?1", [status])
+            .unwrap();
+    }
+    store
+        .conn
+        .execute("UPDATE items SET expires_at = 1 WHERE id = 'elapsed'", [])
+        .unwrap();
+    let before = fs::read(store.path()).unwrap();
+    let report = diff::diff(dir.path(), dir.path(), "HEAD", 1).unwrap();
+    let items = report.memory.as_ref().unwrap();
+    assert_eq!(
+        items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+        ["law", "rule", "decision", "note", "pitfall"]
+    );
+    assert_eq!(items[0].reason, "path trigger: src/a.rs");
+    assert_eq!(items[1].reason, "file citation: src/a.rs");
+    assert!(items[2].reason.contains("parse_user"));
+    let mut json = Vec::new();
+    diff::print(&mut json, &report, true).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&json).unwrap();
+    assert_eq!(json["memory"].as_array().unwrap().len(), 5);
+    assert_eq!(fs::read(store.path()).unwrap(), before);
+
+    for n in 0..25 {
+        store
+            .insert_item(&NewItem {
+                id: &format!("extra{n}"),
+                kind: "note",
+                scope: "global",
+                title: "Extra",
+                body: "src/a.rs",
+                origin: "user",
+            })
+            .unwrap();
+    }
+    let report = diff::diff(dir.path(), dir.path(), "HEAD", 1).unwrap();
+    assert_eq!(report.memory.as_ref().unwrap().len(), 30);
+    let mut text = Vec::new();
+    diff::print(&mut text, &report, false).unwrap();
+    let text = String::from_utf8(text).unwrap();
+    assert!(text.contains("memory: 30 total (showing 20)"));
+    assert_eq!(text.lines().filter(|l| l.contains(" — ")).count(), 20);
+
+    store
+        .conn
+        .execute(
+            "UPDATE meta SET value = '999' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+    let before = fs::read(store.path()).unwrap();
+    let report = diff::diff(dir.path(), dir.path(), "HEAD", 1).unwrap();
+    assert!(report.memory.is_none());
+    assert!(report.memory_unavailable.is_some());
+    assert!(!report.changed.is_empty());
+    assert_eq!(fs::read(store.path()).unwrap(), before);
+}

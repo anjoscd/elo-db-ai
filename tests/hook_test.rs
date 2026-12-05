@@ -356,6 +356,10 @@ fn selector_calibration_matches_real_hook_injection_keys() {
         .unwrap()
         .status
         .success());
+    // Calibration needs deliveries regardless of the pointer score threshold.
+    let config_path = dir_path.join("elo.toml");
+    let config = fs::read_to_string(&config_path).unwrap();
+    fs::write(config_path, config + "\n[hook]\npointer_min_score = 0\n").unwrap();
     fs::write(dir_path.join("input.jsonl"),
         r#"{"id":"A","kind":"rule","scope":"project:api","title":"database","body":"database migration rule","keywords":["database","migration"]}
 {"id":"B","kind":"rule","scope":"project:api","title":"authentication","body":"authentication token rule","keywords":["authentication","token"]}"#).unwrap();

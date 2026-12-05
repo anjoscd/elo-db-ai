@@ -22,6 +22,7 @@ pub mod maintain;
 pub mod map;
 pub mod mcp;
 pub mod prompt_words;
+pub mod ranking;
 pub mod recall;
 pub mod recipe;
 pub mod stats;

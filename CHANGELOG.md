@@ -4,6 +4,15 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.14]
+
+### Added
+
+- Pre-tool repeats unchanged laws by title after a full session delivery (`[hook] law_titles_on_repeat = true`); resets restore full bodies, real prompts silently skip served laws, and real pointers require `[hook] pointer_min_score` (default 0.7). Benchmarks are unchanged.
+- Real prompt ranking adds configurable usage and recency bonuses and an unused-session penalty, preserving laws, eligibility, abstention and benchmarks; item explain reports the adjustments.
+- `elo maintain` and its MCP catalog report possible law conflicts and old items delivered in five sessions without retained usage evidence; both are read-only, including with `--apply`.
+- `elo map diff` now lists related active memory by path triggers, conservative file citations and exact distinctive symbols in backticks, with reasons, law-first ordering and read-only fallback when memory is unavailable.
+
 ## [0.3.13]
 
 ### Added

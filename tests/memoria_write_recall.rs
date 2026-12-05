@@ -278,6 +278,12 @@ fn hook_out(dir: &TempDir, session: &str, prompt: &str) -> String {
 #[test]
 fn hook_delivers_future_expiry_and_never_re_emits_filtered_ids() {
     let dir = TempDir::new().expect("tmp");
+    // Expiry filtering is independent of pointer score filtering.
+    fs::write(
+        dir.path().join("elo.toml"),
+        "[hook]\npointer_min_score = 0\n",
+    )
+    .unwrap();
     fs::create_dir_all(dir.path().join("api")).expect("mkdir");
     fs::write(dir.path().join("api/package.json"), "{}").expect("manifest");
     let mut s = Store::create(dir.path()).expect("open");
@@ -440,6 +446,12 @@ fn recall_ranks_filters_and_folds_accents() {
 #[test]
 fn hook_never_delivers_superseded_expired_or_archived() {
     let dir = TempDir::new().expect("tmp");
+    // Expiry filtering is independent of pointer score filtering.
+    fs::write(
+        dir.path().join("elo.toml"),
+        "[hook]\npointer_min_score = 0\n",
+    )
+    .unwrap();
     fs::create_dir_all(dir.path().join("api")).expect("mkdir");
     fs::write(dir.path().join("api/package.json"), "{}").expect("manifest");
     let mut s = Store::create(dir.path()).expect("open");

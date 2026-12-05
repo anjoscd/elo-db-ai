@@ -36,10 +36,14 @@ pub enum ConfigError {
     },
     #[error("workspace.budget_bytes must be greater than zero")]
     BudgetEmpty,
+    #[error("ranking.{name} must be finite and nonnegative, got {value}")]
+    RankingRange { name: &'static str, value: f64 },
     #[error("shadow.abstain_min_score must be between 0 and 1, got {0}")]
     ShadowScoreRange(f64),
     #[error("workspace.min_score must be between 0 and 1, got {0}")]
     MinScoreRange(f64),
+    #[error("hook.pointer_min_score must be between 0 and 1, got {0}")]
+    PointerMinScoreRange(f64),
     #[error("workspace.abstain_below must be between 0 and 1, got {0}")]
     AbstainBelowRange(f64),
     #[error("workspace.full_min_score must be between 0 and 1, got {0}")]
@@ -74,6 +78,7 @@ pub enum ConfigError {
 pub struct Config {
     pub workspace: Workspace,
     pub hook: Hook,
+    pub ranking: Ranking,
     #[serde(rename = "project")]
     pub projects: Vec<Project>,
     #[serde(rename = "link")]
@@ -90,17 +95,40 @@ pub struct Config {
     pub maintain: Maintain,
 }
 
+/// `[ranking]`: additive adjustments for real prompt selection.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Ranking {
+    pub use_bonus: f64,
+    pub unused_penalty: f64,
+    pub recent_bonus: f64,
+}
+
+impl Default for Ranking {
+    fn default() -> Self {
+        Self {
+            use_bonus: 0.05,
+            unused_penalty: 0.05,
+            recent_bonus: 0.03,
+        }
+    }
+}
+
 /// `[hook]`: body rendering for prompt deliveries.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Hook {
     pub full_max_bytes: usize,
+    pub law_titles_on_repeat: bool,
+    pub pointer_min_score: f64,
 }
 
 impl Default for Hook {
     fn default() -> Self {
         Self {
             full_max_bytes: 360,
+            law_titles_on_repeat: true,
+            pointer_min_score: 0.7,
         }
     }
 }
@@ -269,6 +297,11 @@ impl Config {
 
     /// Checks the rules that the TOML schema cannot express.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if !(0.0..=1.0).contains(&self.hook.pointer_min_score) {
+            return Err(ConfigError::PointerMinScoreRange(
+                self.hook.pointer_min_score,
+            ));
+        }
         if self.workspace.budget_bytes == 0 {
             return Err(ConfigError::BudgetEmpty);
         }
@@ -285,6 +318,15 @@ impl Config {
         }
         if !(0.0..=1.0).contains(&self.workspace.abstain_below) {
             return Err(ConfigError::AbstainBelowRange(self.workspace.abstain_below));
+        }
+        for (name, value) in [
+            ("use_bonus", self.ranking.use_bonus),
+            ("unused_penalty", self.ranking.unused_penalty),
+            ("recent_bonus", self.ranking.recent_bonus),
+        ] {
+            if !value.is_finite() || value < 0.0 {
+                return Err(ConfigError::RankingRange { name, value });
+            }
         }
         self.quotas.validate()?;
         self.validate_projects()?;

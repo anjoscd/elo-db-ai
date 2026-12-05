@@ -61,7 +61,8 @@ fn init_workspace_with_projects(projects: &[&str]) -> TempDir {
     let config = fs::read_to_string(&path).unwrap();
     fs::write(
         path,
-        config.replace("[workspace]", "[workspace]\nfull_min_score = 0"),
+        config.replace("[workspace]", "[workspace]\nfull_min_score = 0")
+            + "\n[hook]\npointer_min_score = 0\n",
     )
     .unwrap();
     dir

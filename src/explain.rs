@@ -114,6 +114,22 @@ pub fn item_report(root: &Path, config: &Config, item: &Item) -> String {
         config.workspace.demote_bad_min
     );
     if let Ok(store) = crate::store::Store::open_read_only(root) {
+        let adjustment = crate::ranking::load(
+            &store,
+            std::slice::from_ref(item),
+            &config.ranking,
+            crate::store::now_seconds(),
+        )
+        .remove(&item.id)
+        .unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "ranking: use={:+.3} unused={:+.3} recent={:+.3} total={:+.3}",
+            adjustment.use_bonus,
+            -adjustment.unused_penalty,
+            adjustment.recent_bonus,
+            adjustment.total()
+        );
         let windows = store.unused_windows(
             crate::store::now_seconds(),
             config.workspace.demote_unused_days,

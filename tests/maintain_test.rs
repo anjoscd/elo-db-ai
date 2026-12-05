@@ -1110,3 +1110,252 @@ fn stale_code_skips_unmapped_projects_and_ambiguous_references() {
     assert_eq!(p.stale_code[0].id, "title");
     assert_eq!(p.stale_code[0].title, "src/missing.rs");
 }
+
+#[test]
+fn law_conflicts_respect_polarity_scopes_and_replacements() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::create(dir.path()).unwrap();
+    add(
+        &store,
+        "yes",
+        "law",
+        "Sempre publicar artefatos validados",
+        100,
+    );
+    add(
+        &store,
+        "deny",
+        "law",
+        "Nunca publicar artefatos validados",
+        200,
+    );
+    let before = store.conn.total_changes();
+    let p = plan(&store, now_seconds()).unwrap();
+    assert_eq!(p.law_conflicts.len(), 1);
+    assert_eq!(p.law_conflicts[0].ids, ["deny", "yes"]);
+    assert_eq!(store.conn.total_changes(), before);
+    store
+        .conn
+        .execute("UPDATE items SET scope='project:a' WHERE id='yes'", [])
+        .unwrap();
+    store
+        .conn
+        .execute("UPDATE items SET scope='project:b' WHERE id='deny'", [])
+        .unwrap();
+    assert!(plan(&store, now_seconds())
+        .unwrap()
+        .law_conflicts
+        .is_empty());
+    store.conn.execute("UPDATE items SET scope='global', body='Sempre publicar artefatos validados' WHERE id='deny'", []).unwrap();
+    assert!(plan(&store, now_seconds())
+        .unwrap()
+        .law_conflicts
+        .is_empty());
+    store.conn.execute("UPDATE items SET body='Nunca publicar artefatos validados. Substitui yes' WHERE id='deny'", []).unwrap();
+    let p = plan(&store, now_seconds()).unwrap();
+    assert_eq!(p.replaced, vec![("yes".into(), "deny".into())]);
+    assert!(p.law_conflicts.is_empty());
+    store.conn.execute("UPDATE items SET body='Nunca publicar artefatos validados', superseded_by='yes' WHERE id='deny'", []).unwrap();
+    assert!(plan(&store, now_seconds())
+        .unwrap()
+        .law_conflicts
+        .is_empty());
+}
+
+#[test]
+fn never_used_requires_age_sessions_and_no_historical_evidence() {
+    let dir = TempDir::new().unwrap();
+    let mut store = Store::create(dir.path()).unwrap();
+    let now = now_seconds();
+    for (id, kind) in [
+        ("unused", "note"),
+        ("opened", "note"),
+        ("automatic", "note"),
+        ("good", "note"),
+        ("reported", "note"),
+        ("law", "law"),
+        ("rule", "rule"),
+        ("new", "note"),
+        ("few", "note"),
+    ] {
+        add(&store, id, kind, &format!("Unique content for {id}"), now);
+        store
+            .conn
+            .execute(
+                "UPDATE items SET created_at=?1 WHERE id=?2",
+                rusqlite::params![now - 15 * 86_400, id],
+            )
+            .unwrap();
+        for session in 0..5 {
+            store.conn.execute("INSERT INTO injections(session_id,event_seq,item_id,mode,kind,scope,at) VALUES (?1,1,?2,?3,?4,'global',?5)", rusqlite::params![if id == "few" { 0 } else { session }.to_string(), id, if session % 2 == 0 { "full" } else { "pointer" }, kind, now - session]).unwrap();
+        }
+    }
+    store
+        .conn
+        .execute(
+            "UPDATE items SET created_at=?1 WHERE id='new'",
+            [now - 13 * 86_400],
+        )
+        .unwrap();
+    store
+        .conn
+        .execute_batch(elo_ctx::usage::ACCESS_SQL)
+        .unwrap();
+    store
+        .conn
+        .execute("INSERT INTO item_access VALUES ('old','opened',1)", [])
+        .unwrap();
+    store
+        .conn
+        .execute(
+            "INSERT INTO auto_usage VALUES ('old',1,'automatic','note','global',?1)",
+            [now - 30 * 86_400],
+        )
+        .unwrap();
+    store
+        .conn
+        .execute(
+            "INSERT INTO feedback VALUES ('good','good','note','global',1)",
+            [],
+        )
+        .unwrap();
+    store.conn.execute("INSERT INTO agent_feedback(session_id,event_seq,item_id,verdict,at) VALUES ('old',1,'reported','used',1)", []).unwrap();
+    let before = store.conn.total_changes();
+    let p = plan(&store, now).unwrap();
+    assert_eq!(p.never_used.len(), 1);
+    assert_eq!(p.never_used[0].id, "unused");
+    assert_eq!(p.never_used[0].sessions, 5);
+    assert_eq!(p.never_used[0].last_delivery, now);
+    let json: serde_json::Value =
+        serde_json::from_str(&elo_ctx::maintain::catalog(&store, 0).unwrap()).unwrap();
+    assert_eq!(json["never_used"][0]["id"], "unused");
+    assert!(json["law_conflicts"].is_array());
+    assert!(elo_ctx::maintain::report(&p, None).contains("never used (suggest elo forget): 1"));
+    assert_eq!(store.conn.total_changes(), before);
+    apply(&mut store, &p, now).unwrap();
+    assert_eq!(store.conn.total_changes(), before);
+    assert_eq!(status(&store, "unused").0, "active");
+}
+
+#[test]
+fn never_used_without_optional_access_table_and_text_limit() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::create(dir.path()).unwrap();
+    let now = now_seconds();
+    for n in 0..31 {
+        let id = format!("unused-{n:02}");
+        add(&store, &id, "note", &id, now);
+        store
+            .conn
+            .execute("UPDATE items SET created_at=1 WHERE id=?1", [&id])
+            .unwrap();
+        for session in 0..5 {
+            store.conn.execute("INSERT INTO injections(session_id,event_seq,item_id,mode,kind,scope,at) VALUES (?1,1,?2,'pointer','note','global',?3)", rusqlite::params![session.to_string(), id, now]).unwrap();
+        }
+    }
+    let before = store.conn.total_changes();
+    let p = plan(&store, now).unwrap();
+    assert_eq!(p.never_used.len(), 31);
+    let text = elo_ctx::maintain::report(&p, None);
+    assert!(text.contains("never used (suggest elo forget): 31"));
+    assert_eq!(text.matches("sessions, last delivery").count(), 30);
+    assert_eq!(store.conn.total_changes(), before);
+    let exists: bool = store
+        .conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='item_access')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!exists);
+}
+
+#[test]
+fn law_conflict_negations_window_and_expiry() {
+    let dir = TempDir::new().unwrap();
+    let mut store = Store::create(dir.path()).unwrap();
+    let now = now_seconds();
+    add(
+        &store,
+        "a",
+        "law",
+        "Sempre publicar artefatos validados",
+        now,
+    );
+    add(
+        &store,
+        "b",
+        "law",
+        "Nunca publicar artefatos validados",
+        now,
+    );
+    for negation in [
+        "não",
+        "nunca",
+        "jamais",
+        "proibido",
+        "sem",
+        "not",
+        "never",
+        "no",
+        "don't",
+        "must not",
+        "forbidden",
+    ] {
+        store
+            .conn
+            .execute(
+                "UPDATE items SET body=?1 WHERE id='b'",
+                [format!("{negation} publicar artefatos validados")],
+            )
+            .unwrap();
+        assert_eq!(
+            plan(&store, now).unwrap().law_conflicts.len(),
+            1,
+            "{negation}"
+        );
+    }
+    let p = plan(&store, now).unwrap();
+    let before = store.conn.total_changes();
+    apply(&mut store, &p, now).unwrap();
+    assert_eq!(store.conn.total_changes(), before);
+    store
+        .conn
+        .execute(
+            "UPDATE items SET body='Nunca a b c publicar artefatos validados' WHERE id='b'",
+            [],
+        )
+        .unwrap();
+    assert!(plan(&store, now).unwrap().law_conflicts.is_empty());
+    store
+        .conn
+        .execute(
+            "UPDATE items SET body='Nunca a b publicar artefatos validados' WHERE id='b'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(plan(&store, now).unwrap().law_conflicts.len(), 1);
+    // A negation in the previous sentence does not reach the term.
+    store
+        .conn
+        .execute(
+            "UPDATE items SET body='Nunca isso. Publicar artefatos validados' WHERE id='b'",
+            [],
+        )
+        .unwrap();
+    assert!(plan(&store, now).unwrap().law_conflicts.is_empty());
+    // A quoted negation is still a negation.
+    store
+        .conn
+        .execute(
+            "UPDATE items SET body='''Nunca'' publicar artefatos validados' WHERE id='b'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(plan(&store, now).unwrap().law_conflicts.len(), 1);
+    store.conn.execute("UPDATE items SET body='Publicar artefatos validados. Nunca publicar artefatos validados' WHERE id='b'", []).unwrap();
+    assert!(plan(&store, now).unwrap().law_conflicts.is_empty());
+    store.conn.execute("UPDATE items SET body='Nunca publicar artefatos validados', expires_at=?1 WHERE id='b'", [now]).unwrap();
+    assert!(plan(&store, now).unwrap().law_conflicts.is_empty());
+}

@@ -4,7 +4,7 @@
 //! touch the file it cites works better (arXiv 2607.20972). This module only chooses and
 //! renders; the hook (`hook::run`) owns the session lock, the event counter and the
 //! injection records, exactly like for user-prompt-submit.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::bench::fixture::{Item, Kind};
 
@@ -18,7 +18,10 @@ pub const DEDUP_WINDOW: u64 = 10;
 /// The chosen items and the rendered envelope.
 #[derive(Debug, Default, PartialEq)]
 pub struct Cue {
+    /// Full deliveries only; title reminders must not create injection rows.
     pub ids: Vec<String>,
+    /// Laws sent as a title line: the hook keeps them out of the next window too.
+    pub titles: Vec<String>,
     pub rendered: String,
 }
 
@@ -111,7 +114,7 @@ fn envelope(nonce: u64, event_id: &str, content: &str) -> String {
     }
 }
 
-/// Chooses the items whose triggers name one of `paths`, skipping `recent` ones, and
+/// Chooses items anchored to `paths`, skipping `recent` ones (full or title), and
 /// renders them. `items` must already be filtered to deliverable ones.
 pub fn select(
     paths: &[String],
@@ -119,6 +122,7 @@ pub fn select(
     recent: &BTreeSet<String>,
     event_id: &str,
     nonce: u64,
+    law_full: &BTreeMap<String, String>,
 ) -> Option<Cue> {
     if paths.is_empty() {
         return None;
@@ -135,33 +139,48 @@ pub fn select(
             .then_with(|| a.id.cmp(&b.id))
     });
     let mut ids = Vec::new();
+    let mut titles = Vec::new();
     let mut content = String::new();
+    let mut delivered = 0;
     // The cap counts delivered items: one too big to fit does not take a small one's place.
     for (item, via) in found {
-        if ids.len() >= MAX_ITEMS {
+        if delivered >= MAX_ITEMS {
             break;
         }
+        let title = item.kind == Kind::Law
+            && law_full.get(&item.id) == Some(&crate::bench::selector::law_version(item));
+        let body = if title {
+            crate::bench::selector::law_title(&item.title, &item.scope, &item.id)
+        } else {
+            escape(&item.body)
+        };
         let line = format!(
             "[{} · {} · via file {}] {}: {}\n",
             kind_name(item.kind),
             inline(&item.scope),
             inline(&via),
             inline(&item.id),
-            escape(&item.body)
+            body
         );
         let candidate = format!("{content}{line}");
         if envelope(nonce, event_id, &candidate).len() > MAX_BYTES {
             continue;
         }
         content = candidate;
-        ids.push(item.id.clone());
+        delivered += 1;
+        if title {
+            titles.push(item.id.clone());
+        } else {
+            ids.push(item.id.clone());
+        }
     }
-    if ids.is_empty() {
+    if delivered == 0 {
         return None;
     }
     Some(Cue {
         rendered: envelope(nonce, event_id, &content),
         ids,
+        titles,
     })
 }
 
