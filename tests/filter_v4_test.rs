@@ -295,6 +295,7 @@ fn rule_pointer_cut_keeps_original_envelope_accounting() {
     for budget in 100..800 {
         let mut c = Config::default();
         c.workspace.budget_bytes = budget;
+        c.hook.full_max_bytes = 0;
         let mut item = note(0);
         item.kind = Kind::Rule;
         item.body = "x".repeat(3000);
@@ -357,6 +358,7 @@ fn tight_budgets_preserve_exact_law_rule_output_without_notes() {
 fn note_recency_stays_within_layers_and_rule_and_note_pointers_are_scored() {
     let mut c = Config::parse("[[project]]\nname='a'\nroot='a'\n[[project]]\nname='b'\nroot='b'\n[[link]]\nname='ab'\nprojects=['a','b']", Path::new("test")).unwrap();
     c.workspace.notes_budget_bytes = 0;
+    c.hook.full_max_bytes = 0;
     let mut items: Vec<_> = (0..6).map(note).collect();
     for (i, item) in items.iter_mut().enumerate() {
         item.scope = ["project:a", "link:ab", "global"][i / 2].into();

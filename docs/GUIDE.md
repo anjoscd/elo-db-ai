@@ -103,9 +103,14 @@ elo explain rule-tests
 elo explain --last
 elo good rule-tests
 elo stats --by kind
+elo gain --since 7d
 ```
 
 `elo bad <id>` records negative feedback. `elo supersede <old> <new>` links a decision or note to its replacement; `elo recall <query> --history` includes inactive items. `elo forget <id>` archives an item and retains its record.
+
+`elo add` saves first and then warns about up to three active items with a similar title and body (or an identical body), so a duplicate can be superseded or forgotten; nothing is changed for you. `elo recall` and `elo map query --contains` understand identifiers: `paymentRetry`, `payment_retry` and `PaymentRetry` find one another.
+
+Long non-law bodies reach the agent in layers: the hook sends the title and the opening sentence with the command that opens the rest (`… (full: elo context <scope> --ids <id>)`); laws always go out whole. `[hook] full_max_bytes` in `elo.toml` sets the limit (default 360 bytes; 0 sends every body whole). `elo gain` shows, for a window (default 7 days), the bytes delivered, the bytes saved by pointers and excerpts (opened excerpts saved nothing) and what was used; history it cannot prove is reported as not measured, never estimated.
 
 `elo add --triggers` sets keywords. To supply path triggers or `always`, import JSONL. For example, save this single line as `memory.jsonl`:
 
@@ -185,7 +190,7 @@ elo shadow calibrate                 # score bands vs. observed usage, to tune a
 
 Recipes require at least two steps and are stored as global notes. The commands use the English option names; the old Portuguese names still work as hidden aliases.
 
-`elo maintain` shows a plan. `--apply` first backs up the store, then attempts valid duplicate supersessions, marks expired items and removes old or orphaned automatic usage rows. Similar decisions, notes, laws and rules are suggestions for manual review (`elo supersede` for decisions and notes, `elo forget` for laws and rules); duplicate laws are reported without automatic consolidation. It also reports items whose own text says they replace another one ("substitui", "replaces", "supersedes", "revoga", "revokes", not denied just before by "não", "not", "never" or "nunca", followed within 120 characters by the id of an older item, or by a quoted passage of its title or id, or of at least 12 characters of its text; a law may replace a law or a rule, other kinds only their own kind, in the same scope or with a global one) while the old one is still active, and, separately, items that say they amend another one ("ajusta", "corrige", "amends", "adjusts"), where both stay active. Nothing of this is applied by `--apply`.
+`elo maintain` shows a plan. It also lists active items that cite a code file gone from both the code map and the disk (only paths with a folder and an extension the map reads; function names are not judged), without changing anything. `--apply` first backs up the store, then attempts valid duplicate supersessions, marks expired items and removes old or orphaned automatic usage rows. Similar decisions, notes, laws and rules are suggestions for manual review (`elo supersede` for decisions and notes, `elo forget` for laws and rules); duplicate laws are reported without automatic consolidation. It also reports items whose own text says they replace another one ("substitui", "replaces", "supersedes", "revoga", "revokes", not denied just before by "não", "not", "never" or "nunca", followed within 120 characters by the id of an older item, or by a quoted passage of its title or id, or of at least 12 characters of its text; a law may replace a law or a rule, other kinds only their own kind, in the same scope or with a global one) while the old one is still active, and, separately, items that say they amend another one ("ajusta", "corrige", "amends", "adjusts"), where both stay active. Nothing of this is applied by `--apply`.
 
 `elo maintain review` lists proposals submitted by the agent through MCP. Each one was validated when submitted and is validated again before it is applied, inside a single transaction; only triggers or scope change, never titles or bodies. `elo shadow calibrate` reads the local shadow log, which records whether the selector would have stayed silent on each prompt, and shows, per score band, how often something was used and the proportion of agent reports marked `ignored` for items delivered in the same event (`n/a` without reports).
 

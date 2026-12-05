@@ -53,7 +53,7 @@ fn file_like(word: &str) -> bool {
 }
 
 /// `path` ends with the whole component(s) of `suffix`.
-fn ends_with_component(path: &str, suffix: &str) -> bool {
+pub(crate) fn ends_with_component(path: &str, suffix: &str) -> bool {
     let path = path.trim_start_matches("./").trim_start_matches('/');
     let suffix = suffix.trim_start_matches("./").trim_start_matches('/');
     !suffix.is_empty() && (path == suffix || path.ends_with(&format!("/{suffix}")))

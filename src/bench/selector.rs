@@ -89,7 +89,13 @@ fn nonce(fx: &Fixture, ev: &Event) -> u64 {
     z ^ (z >> 31)
 }
 
-fn escape(text: &str) -> String {
+/// [`escape`] for integration tests, which cannot see crate items.
+#[doc(hidden)]
+pub fn escape_for_tests(text: &str) -> String {
+    escape(text)
+}
+
+pub(crate) fn escape(text: &str) -> String {
     text.replace("<elo", "‹elo")
         .replace("</elo", "‹/elo")
         .chars()
@@ -104,7 +110,7 @@ fn escape(text: &str) -> String {
         .replace('\n', "\n  ")
 }
 
-fn inline(text: &str) -> String {
+pub(crate) fn inline(text: &str) -> String {
     escape(text).replace('\n', " ").replace('"', "&quot;")
 }
 
@@ -129,6 +135,59 @@ pub fn render(fx: &Fixture, ev: &Event, selection: &Selection) -> String {
     }
 }
 
+/// Keep the opening sentence, extending a short opening through the next sentence.
+pub(crate) fn summary(body: &str) -> &str {
+    let mut end = body.len();
+    let mut first = true;
+    let mut content = 0;
+    for (index, ch) in body.char_indices() {
+        if ch == '\n'
+            || ch == ';'
+            || (matches!(ch, '.' | '!' | '?') && body[index + ch.len_utf8()..].starts_with(' '))
+        {
+            let cut = index + ch.len_utf8();
+            let length = body[..cut].trim().len();
+            // A blank line or a repeated delimiter adds nothing: it is not a sentence.
+            if length == content {
+                continue;
+            }
+            content = length;
+            if !first || length >= 60 {
+                end = cut;
+                break;
+            }
+            first = false;
+        }
+    }
+    end = end.min(240);
+    while !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    body[..end].trim()
+}
+
+/// The excerpt and open command the hook sends in place of a body, or `None` when the body
+/// goes out whole (a law, a short body, or an excerpt that would not be shorter).
+pub(crate) fn excerpt_text(
+    law: bool,
+    body: &str,
+    scope: &str,
+    id: &str,
+    limit: usize,
+) -> Option<String> {
+    if law || limit == 0 || body.len() <= limit {
+        return None;
+    }
+    let short = format!(
+        "{}… (full: elo context {} --ids {})",
+        escape(summary(body)),
+        inline(scope),
+        inline(id)
+    );
+    // A low limit can make the excerpt and its command longer than the body.
+    (short.len() < escape(body).len()).then_some(short)
+}
+
 /// Rendered payload bytes, including grouped pointers and omission notices.
 /// `real` is real use: pointer lines name their ids, so opening one is attributable.
 /// Benchmark mode keeps the legacy bytes.
@@ -145,7 +204,17 @@ pub(crate) fn render_content(fx: &Fixture, selection: &Selection, real: bool) ->
                 "[{reason}{} · via keyword] {}: {}\n",
                 inline(&item.scope),
                 inline(id),
-                escape(&item.body)
+                real.then(|| {
+                    excerpt_text(
+                        item.kind == Kind::Law,
+                        &item.body,
+                        &item.scope,
+                        id,
+                        fx.config.hook.full_max_bytes,
+                    )
+                })
+                .flatten()
+                .unwrap_or_else(|| escape(&item.body))
             ));
         }
     }
@@ -193,4 +262,68 @@ pub(crate) fn render_content(fx: &Fixture, selection: &Selection, real: bool) ->
         content.push_str(&format!("{}\n", escape(line)));
     }
     content
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{excerpt_text, summary};
+
+    #[test]
+    fn summary_threshold_is_strict_and_laws_are_exempt() {
+        let long = |n: usize| {
+            format!(
+                "{}{}",
+                "Opening sentence that is long enough to stand. ",
+                "x".repeat(n)
+            )
+        };
+        assert!(excerpt_text(false, &long(313), "g", "i", 360).is_none());
+        assert!(excerpt_text(false, &long(314), "g", "i", 360).is_some());
+        assert!(excerpt_text(true, &long(1000), "g", "i", 360).is_none());
+        assert!(excerpt_text(false, &long(1000), "g", "i", 0).is_none());
+        // Not shorter than the body: sent whole.
+        assert!(excerpt_text(false, &"x".repeat(150), "g", "i", 100).is_none());
+    }
+
+    #[test]
+    fn blank_lines_are_not_sentences() {
+        let body = format!(
+            "Note:\n\nThe real content starts here and it is long enough. {}",
+            "x ".repeat(200)
+        );
+        assert_eq!(
+            summary(&body),
+            "Note:\n\nThe real content starts here and it is long enough."
+        );
+        let body = format!(
+            "\n\nThe real content starts here and it is long enough to stand. {}",
+            "x ".repeat(200)
+        );
+        assert_eq!(
+            summary(&body),
+            "The real content starts here and it is long enough to stand."
+        );
+    }
+
+    #[test]
+    fn summary_boundaries_are_utf8_safe() {
+        for delimiter in [". ", "! ", "? ", ";", "\n"] {
+            let first = "á".repeat(32);
+            let body = format!("{first}{delimiter}{}", "tail ".repeat(100));
+            assert_eq!(summary(&body), format!("{first}{}", delimiter.trim_end()));
+            let body = format!("Hi{delimiter}Second sentence.{delimiter}Hidden");
+            assert!(summary(&body).contains("Second sentence."));
+            assert!(!summary(&body).contains("Hidden"));
+        }
+        for body in [
+            "á".repeat(300),
+            "😀".repeat(100),
+            format!("a{}", "😀".repeat(100)),
+        ] {
+            let result = summary(&body);
+            assert!(result.len() <= 240);
+            assert!(result.len() >= 237);
+            assert!(body.starts_with(result));
+        }
+    }
 }

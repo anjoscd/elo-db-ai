@@ -73,6 +73,7 @@ pub enum ConfigError {
 #[serde(deny_unknown_fields, default)]
 pub struct Config {
     pub workspace: Workspace,
+    pub hook: Hook,
     #[serde(rename = "project")]
     pub projects: Vec<Project>,
     #[serde(rename = "link")]
@@ -87,6 +88,21 @@ pub struct Config {
     pub feedback: Feedback,
     /// `[maintain]`: idle maintenance settings.
     pub maintain: Maintain,
+}
+
+/// `[hook]`: body rendering for prompt deliveries.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Hook {
+    pub full_max_bytes: usize,
+}
+
+impl Default for Hook {
+    fn default() -> Self {
+        Self {
+            full_max_bytes: 360,
+        }
+    }
 }
 
 /// `[feedback]`: controls how often the agent is asked to report usefulness.

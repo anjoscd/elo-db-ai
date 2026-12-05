@@ -499,3 +499,69 @@ pub fn forget_at(store: &mut Store, id: &str, now: i64) -> Result<(), WriteError
     tx.commit()?;
     Ok(())
 }
+
+/// A bounded, advisory match returned after a successful add.
+#[derive(Debug, serde::Serialize)]
+pub struct SimilarItem {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub score: f64,
+}
+
+/// Search only title candidates; failure must not turn a committed add into an error.
+pub fn similar_after_add(store: &Store, id: &str, entry: &NewEntry) -> Vec<SimilarItem> {
+    find_similar(store, id, entry).unwrap_or_default()
+}
+
+fn find_similar(store: &Store, id: &str, entry: &NewEntry) -> rusqlite::Result<Vec<SimilarItem>> {
+    use unicode_normalization::UnicodeNormalization;
+    // macOS text may arrive decomposed (NFD): compose so accents stay inside words.
+    let title: String = entry.title.nfc().collect();
+    let query = title
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .take(32)
+        .map(|word| format!("\"{word}\""))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut statement = store.conn.prepare(
+        "SELECT i.id, i.kind, i.title, i.body FROM items_fts \
+         JOIN items i ON i.rowid = items_fts.rowid \
+         WHERE items_fts MATCH ?1 AND i.id != ?2 AND i.status = 'active' \
+         AND (i.expires_at IS NULL OR i.expires_at > ?3) \
+         AND (i.scope = ?4 OR i.scope = 'global') \
+         ORDER BY rank, i.id LIMIT 20",
+    )?;
+    let words = crate::maintain::words(&entry.body);
+    let rows = statement.query_map(
+        rusqlite::params![format!("title : ({query})"), id, now_seconds(), entry.scope],
+        |row| {
+            let body: String = row.get(3)?;
+            Ok(SimilarItem {
+                id: row.get(0)?,
+                kind: row.get(1)?,
+                title: row.get(2)?,
+                // An identical body is a duplicate even when it has no long words to compare.
+                score: if body.trim().nfc().eq(entry.body.trim().nfc()) {
+                    1.0
+                } else {
+                    crate::maintain::similarity(&words, &crate::maintain::words(&body))
+                },
+            })
+        },
+    )?;
+    let mut matches = Vec::new();
+    for row in rows {
+        let item = row?;
+        if item.score >= crate::maintain::SIMILAR_MIN {
+            matches.push(item);
+        }
+    }
+    matches.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+    matches.truncate(3);
+    Ok(matches)
+}

@@ -379,7 +379,10 @@ fn migration_v3_backs_up_history_and_newer_schema_is_rejected() {
     store.conn.execute_batch("DROP TABLE auto_usage; DROP INDEX injections_session_event; UPDATE meta SET value='3' WHERE key='schema_version'").unwrap();
     drop(store);
     let store = Store::open(dir.path()).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 6);
+    assert_eq!(
+        store.schema_version().unwrap(),
+        elo_ctx::store::SCHEMA_VERSION
+    );
     store.check_schema().unwrap();
     assert_eq!(store.stats(None, GroupBy::Kind).unwrap().good, 1);
     let backup = std::fs::read_dir(dir.path().join(".elo"))
@@ -400,7 +403,10 @@ fn migration_v3_backs_up_history_and_newer_schema_is_rejected() {
     );
     store
         .conn
-        .execute("UPDATE meta SET value='7' WHERE key='schema_version'", [])
+        .execute(
+            "UPDATE meta SET value=?1 WHERE key='schema_version'",
+            [(elo_ctx::store::SCHEMA_VERSION + 1).to_string()],
+        )
         .unwrap();
     assert!(matches!(
         Store::open(dir.path()),
@@ -704,7 +710,10 @@ fn migration_v5_preserves_history_and_defaults_to_prompt() {
         .unwrap();
     drop(store);
     let store = Store::open(dir.path()).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 6);
+    assert_eq!(
+        store.schema_version().unwrap(),
+        elo_ctx::store::SCHEMA_VERSION
+    );
     store.check_schema().unwrap();
     let via: String = store
         .conn

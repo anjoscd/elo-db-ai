@@ -4,7 +4,15 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.3.13]
+
+### Added
+
+- The prompt hook summarizes long non-law bodies with a UTF-8-safe excerpt and an explicit context command (`[hook] full_max_bytes = 360`, zero disables); packing counts emitted bytes, shadow and explain show the excerpt, and validated opens count as usage while response evidence keeps the complete body.
+- `elo maintain` reports active items that cite a code file gone from both the map and the disk (paths with a folder and an extension the map reads; read-only), also available as `stale_code` in the MCP maintenance catalog. Function names are not judged: the map cannot prove them gone.
+- Identifier-aware recall splits camelCase/PascalCase, acronyms and digits in both indexed text and queries, with lower-weight parts and a v7 FTS rebuild; map `--contains` ignores case, underscores and hyphens while keeping exact names first. Hook trigger selection is unchanged.
+- `elo add` warns on stderr about up to three active similar memories after saving, using one bounded FTS query and maintain’s Jaccard score; MCP `elo_add` adds a `similar` list while preserving its ID text.
+- Add `elo gain [--since <unix|Nd>] [--json]`: counted local deliveries, bytes, pointer savings and usage, with explicit unmeasured history and bytes/4 approximate tokens.
 
 ## [0.3.12]
 

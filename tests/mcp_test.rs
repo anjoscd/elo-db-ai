@@ -389,6 +389,7 @@ fn missing_root_fails_only_on_stderr() {
 fn agent_feedback_tool_accepts_only_recent_deliveries() {
     let dir = workspace();
     let db = rusqlite::Connection::open(dir.path().join(".elo/elo.db")).unwrap();
+    elo_ctx::store::register_functions(&db).unwrap();
     let insert_item = |id: &str| {
         db.execute(
             "INSERT INTO items (id, kind, scope, title, body, origin, triggers, created_at, updated_at) \
@@ -700,5 +701,35 @@ fn map_paths_stay_inside_workspace() {
     for mode in ["contains", "calls", "impact"] {
         content(&session.tool("elo_map", json!({"mode":mode,"value":"../x"})));
     }
+    session.close();
+}
+
+#[test]
+fn add_returns_similar_without_changing_id_content() {
+    let dir = workspace();
+    let mut session = Session::new(dir.path(), None);
+    let args = json!({"kind":"note", "scope":"global", "text":"Database connection pooling improves server performance"});
+    let first = session.tool("elo_add", args.clone());
+    let id = content(&first).to_owned();
+    assert_eq!(first["result"]["similar"], json!([]));
+    let mut next = args.clone();
+    next["text"] = json!("Database connection pooling improves server performance greatly");
+    next["paths"] = json!(["src/**"]);
+    let second = session.tool("elo_add", next);
+    assert_ne!(content(&second), id);
+    let matches = second["result"]["similar"].as_array().unwrap();
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0]["id"], id);
+    let extra = second["result"]["content"][1]["text"].as_str().unwrap();
+    assert!(
+        extra.starts_with(&format!("similar: {id} (note) ")),
+        "{extra}"
+    );
+    assert!(first["result"]["content"].as_array().unwrap().len() == 1);
+    assert_eq!(matches[0]["kind"], "note");
+    assert_eq!(matches[0]["title"], args["text"]);
+    assert!((matches[0]["score"].as_f64().unwrap() - 6.0 / 7.0).abs() < 1e-9);
+    let different = session.tool("elo_add", json!({"kind":"note", "scope":"global", "text":"Flowers need sunlight and regular watering"}));
+    assert_eq!(different["result"]["similar"], json!([]));
     session.close();
 }

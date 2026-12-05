@@ -1001,3 +1001,112 @@ fn a_quoted_id_is_a_reference() {
         ]
     );
 }
+
+#[test]
+fn stale_code_requires_map_checks_disk_and_status_and_ignores_names() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::create(dir.path()).unwrap();
+    add(&store, "gone", "law", "Keep src/deleted.rs", 100);
+    let unsynced = plan(&store, 200).unwrap();
+    assert!(unsynced.stale_code.is_empty());
+    let unsynced_json: serde_json::Value =
+        serde_json::from_str(&elo_ctx::maintain::catalog(&store, 0).unwrap()).unwrap();
+    assert_eq!(unsynced_json["map_synced"], false);
+    assert!(elo_ctx::maintain::report(&unsynced, None).contains("code map not synchronized"));
+    assert!(!dir.path().join(".elo/map.db").exists());
+    std::fs::create_dir_all(dir.path().join("app/src")).unwrap();
+    std::fs::write(dir.path().join("app/package.json"), "{}").unwrap();
+    std::fs::write(
+        dir.path().join("app/src/known.ts"),
+        "export function presentName() {}\nexport class Known { present() {} }\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("app/src/deleted.rs"), "fn old() {}").unwrap();
+    let mut map = elo_ctx::map::store::MapStore::open(dir.path()).unwrap();
+    map.sync(dir.path(), None).unwrap();
+    std::fs::remove_file(dir.path().join("app/src/deleted.rs")).unwrap();
+    map.sync(dir.path(), None).unwrap();
+    std::fs::write(dir.path().join("app/src/unmapped.ts"), "").unwrap();
+    std::fs::write(dir.path().join("local.rs"), "").unwrap();
+    add(&store, "disk", "note", "src/unmapped.ts local.rs", 100);
+    add(
+        &store,
+        "symbol",
+        "decision",
+        "src/known.ts `missingName` `missing_name` `mod::absent` `gone()` `presentName()` `plain` `Known::absent()` `Known.present()` `serde_json::from_str` `lib::Known::gone`",
+        100,
+    );
+    add(&store, "unanchored", "note", "`missingName`", 100);
+    add(&store, "suffix", "note", "known.ts", 100);
+    for state in ["superseded", "archived", "expired"] {
+        add(&store, state, "note", "src/deleted.rs", 100);
+        store
+            .conn
+            .execute("UPDATE items SET status=?1 WHERE id=?1", [state])
+            .unwrap();
+    }
+    add(&store, "overdue", "note", "src/deleted.rs", 100);
+    store
+        .conn
+        .execute("UPDATE items SET expires_at=150 WHERE id='overdue'", [])
+        .unwrap();
+    let before = store.conn.total_changes();
+    let p = plan(&store, 200).unwrap();
+    assert!(p.map_synced);
+    // Quoted names are never judged: the map keeps no fields, variants or libraries.
+    assert_eq!(p.stale_code.len(), 1);
+    assert_eq!(p.stale_code[0].id, "gone");
+    assert_eq!(p.stale_code[0].missing, ["src/deleted.rs"]);
+    assert_eq!(store.conn.total_changes(), before);
+    let json: serde_json::Value =
+        serde_json::from_str(&elo_ctx::maintain::catalog(&store, 0).unwrap()).unwrap();
+    assert!(json["stale_code"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|i| i["id"] == "gone"));
+    assert_eq!(json["map_synced"], true);
+    assert!(elo_ctx::maintain::report(&p, None).contains("stale code (read-only)"));
+}
+
+#[test]
+fn stale_code_skips_unmapped_projects_and_ambiguous_references() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::create(dir.path()).unwrap();
+    for project in ["mapped", "other"] {
+        std::fs::create_dir_all(dir.path().join(project)).unwrap();
+        std::fs::write(dir.path().join(project).join("package.json"), "{}").unwrap();
+    }
+    std::fs::write(dir.path().join("mapped/file.ts"), "function keepName() {}").unwrap();
+    let mut map = elo_ctx::map::store::MapStore::open(dir.path()).unwrap();
+    map.sync(dir.path(), Some(&dir.path().join("mapped")))
+        .unwrap();
+    add(&store, "unmapped", "note", "src/missing.ts", 100);
+    store
+        .conn
+        .execute(
+            "UPDATE items SET scope='project:other' WHERE id='unmapped'",
+            [],
+        )
+        .unwrap();
+    add(
+        &store,
+        "ambiguous",
+        "note",
+        "file.ts legacy.py/gone.rs ../src/gone.ts ./gone.ts https://example.com/a.rs src/*.rs v1.2 `plain` `keepName()` `unfinishedName",
+        100,
+    );
+    add(&store, "other-global", "note", "other/missing.ts", 100);
+    add(&store, "title", "pitfall", "review this", 100);
+    store
+        .conn
+        .execute(
+            "UPDATE items SET title='src/missing.rs' WHERE id='title'",
+            [],
+        )
+        .unwrap();
+    let p = plan(&store, 200).unwrap();
+    assert_eq!(p.stale_code.len(), 1);
+    assert_eq!(p.stale_code[0].id, "title");
+    assert_eq!(p.stale_code[0].title, "src/missing.rs");
+}

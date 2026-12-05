@@ -285,6 +285,7 @@ More options for every tool (project-level files, rule export, hook events): [In
 | Save a law (only you can) | `elo add law --as-user ...` |
 | Search the memory | `elo recall "deploy"` |
 | See why something was sent | `elo explain --last` |
+| See what the memory saved | `elo gain` |
 | Index the code | `elo map sync` |
 | Who calls a function | `elo map query --calls authenticate` |
 | What a diff touches | `elo map diff --base main` |

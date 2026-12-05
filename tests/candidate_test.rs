@@ -257,3 +257,94 @@ fn pointers_opened_counts_only_opens_after_a_delivery_of_the_period() {
     assert_eq!(store.pointer_opens(Some(now - 3600)), Some((0, 1)));
     assert_eq!(store.pointer_opens(Some(now - 2 * 86400)), Some((1, 1)));
 }
+
+#[test]
+fn opening_a_summarized_delivery_counts_as_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = setup_candidate(dir.path());
+    let body = format!(
+        "This opening sentence is long enough to be delivered as a summary alone. {}",
+        "hidden detail ".repeat(100)
+    );
+    store
+        .conn
+        .execute("UPDATE items SET body=?1 WHERE id='R'", [&body])
+        .unwrap();
+    let output = prompt_output(dir.path());
+    assert!(
+        output.contains("… (full: elo context global --ids R)"),
+        "{output}"
+    );
+    assert!(!output.contains("hidden detail"));
+    let log = std::fs::read_to_string(dir.path().join(".elo/shadow/log.jsonl")).unwrap();
+    let record: serde_json::Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    assert_eq!(record["rendered"].as_str().unwrap(), output);
+    assert!(elo_ctx::explain::last_report(dir.path(), Some("s")).contains(&output));
+    open_in(dir.path(), "s", "elo context global --ids R", &body);
+    assert_eq!(opens(&store), 1);
+}
+
+#[test]
+fn summary_does_not_change_response_usage_threshold() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = setup_candidate(dir.path());
+    let body = format!(
+        "This opening sentence is long enough to be delivered as a summary alone. {}",
+        "quartz falcon glacier nebula copper willow amber violet ".repeat(20)
+    );
+    store
+        .conn
+        .execute("UPDATE items SET body=?1 WHERE id='R'", [&body])
+        .unwrap();
+    assert!(prompt_output(dir.path()).contains("… (full:"));
+    let response = "quartz falcon glacier nebula copper willow amber violet";
+    assert!(elo_ctx::usage::response_uses("R", &body, response));
+    assert_eq!(
+        elo_ctx::usage::record_response(dir.path(), "s", 2, 20, response).unwrap(),
+        1
+    );
+}
+
+#[test]
+fn opening_a_body_that_went_out_whole_is_not_a_summary_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = setup_candidate(dir.path());
+    // Over the limit, but an excerpt would not be shorter: the body is sent whole.
+    std::fs::write(
+        dir.path().join("elo.toml"),
+        "[workspace]\nfull_min_score = 0\n[hook]\nfull_max_bytes = 100\n",
+    )
+    .unwrap();
+    let body = "x".repeat(150);
+    store
+        .conn
+        .execute("UPDATE items SET body=?1 WHERE id='R'", [&body])
+        .unwrap();
+    let output = prompt_output(dir.path());
+    assert!(!output.contains("(full: elo context"), "{output}");
+    assert!(output.contains(&format!("R: {body}")), "{output}");
+    open_in(dir.path(), "s", "elo context global --ids R", &body);
+    assert_eq!(opens(&store), 0);
+}
+
+#[test]
+fn opening_a_whole_pre_tool_delivery_is_not_a_summary_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = setup_candidate(dir.path());
+    let body = format!(
+        "This opening sentence is long enough to be delivered as a summary alone. {}",
+        "hidden detail ".repeat(100)
+    );
+    store
+        .conn
+        .execute("UPDATE items SET body=?1 WHERE id='R'", [&body])
+        .unwrap();
+    prompt_output(dir.path());
+    // Pre-tool deliveries go out whole and are recorded with via = 'path'.
+    store
+        .conn
+        .execute("UPDATE injections SET via='path' WHERE item_id='R'", [])
+        .unwrap();
+    open_in(dir.path(), "s", "elo context global --ids R", &body);
+    assert_eq!(opens(&store), 0);
+}

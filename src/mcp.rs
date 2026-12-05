@@ -120,8 +120,41 @@ fn dispatch(root: &Path, message: Value) -> Option<Value> {
             if let Err(message) = validate_arguments(args, &definition["inputSchema"]) {
                 return Some(error(id, -32602, &message));
             }
-            match call_tool(root, name, args) {
-                Ok(text) => json!({"content":[{"type":"text","text":text}],"isError":false}),
+            let mut similar = Vec::new();
+            match call_tool(root, name, args, &mut similar) {
+                Ok(text) => {
+                    let mut result =
+                        json!({"content":[{"type":"text","text":text}],"isError":false});
+                    if name == "elo_add" {
+                        // Clients show content, not extra fields: repeat the matches as text.
+                        if !similar.is_empty() {
+                            let lines: Vec<String> = similar
+                                .iter()
+                                .map(|s| {
+                                    // One line per match, as on the CLI: titles may span lines.
+                                    let title: String = s
+                                        .title
+                                        .split_whitespace()
+                                        .collect::<Vec<_>>()
+                                        .join(" ")
+                                        .chars()
+                                        .take(120)
+                                        .collect();
+                                    format!(
+                                        "similar: {} ({}) {title} (score {:.2})",
+                                        s.id, s.kind, s.score
+                                    )
+                                })
+                                .collect();
+                            result["content"]
+                                .as_array_mut()
+                                .expect("content is an array")
+                                .push(json!({"type":"text","text":lines.join("\n")}));
+                        }
+                        result["similar"] = json!(similar);
+                    }
+                    result
+                }
                 Err(err) => {
                     json!({"content":[{"type":"text","text":err.to_string()}],"isError":true})
                 }
@@ -213,7 +246,12 @@ fn config(root: &Path) -> Result<Config, crate::config::ConfigError> {
     }
 }
 
-fn call_tool(root: &Path, name: &str, args: &Value) -> Result<String, Box<dyn std::error::Error>> {
+fn call_tool(
+    root: &Path,
+    name: &str,
+    args: &Value,
+    similar: &mut Vec<write::SimilarItem>,
+) -> Result<String, Box<dyn std::error::Error>> {
     let text = |key: &str| args[key].as_str().unwrap_or_default();
     match name {
         "elo_recall" => {
@@ -279,11 +317,13 @@ fn call_tool(root: &Path, name: &str, args: &Value) -> Result<String, Box<dyn st
             };
             let mut store = Store::open(root)?;
             let paths = strings("paths");
-            Ok(if paths.is_empty() {
+            let id = if paths.is_empty() {
                 write::add(&mut store, &entry)?
             } else {
                 write::add_with_paths(&mut store, &entry, &paths)?
-            })
+            };
+            *similar = write::similar_after_add(&store, &id, &entry);
+            Ok(id)
         }
         "elo_explain" => {
             let store = context::open(root)?;

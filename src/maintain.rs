@@ -34,6 +34,160 @@ pub struct Plan {
     pub amended: Vec<(String, String)>,
     /// Kind of every item named above, to print the right command.
     pub kinds: BTreeMap<String, String>,
+    pub stale_code: Vec<StaleCode>,
+    pub map_synced: bool,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct StaleCode {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub missing: Vec<String>,
+}
+
+/// Read the map without creating or migrating it, even when it is unavailable.
+fn code_map(root: &Path) -> Option<Vec<String>> {
+    let conn = rusqlite::Connection::open_with_flags(
+        root.join(".elo/map.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .ok()?;
+    // A sync in progress holds the lock briefly: wait rather than report an unsynced map.
+    conn.busy_timeout(std::time::Duration::from_secs(5)).ok()?;
+    let files = conn
+        .prepare("SELECT path FROM files ORDER BY path")
+        .ok()?
+        .query_map([], |r| r.get::<_, String>(0))
+        .ok()?
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    if files.is_empty() {
+        return None;
+    }
+    Some(files)
+}
+
+fn code_path(word: &str) -> bool {
+    // URLs, globs, home or absolute paths (outside the map) are too ambiguous to diagnose.
+    // `..` leaves the workspace; `./` is stripped by the caller.
+    if word.contains(':')
+        || word.contains(['*', '?', '=', '|', '~'])
+        || word.starts_with('/')
+        || word.starts_with('$')
+        || word.split('/').any(|part| part == "." || part == "..")
+    {
+        return false;
+    }
+    // Only languages the map indexes can be judged missing: a script the map never reads
+    // is not evidence of anything.
+    let mapped = |part: &str| {
+        matches!(
+            part.rsplit_once('.')
+                .map(|(stem, ext)| (stem.is_empty(), ext)),
+            Some((
+                false,
+                "rs" | "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs"
+            ))
+        )
+    };
+    let parts: Vec<&str> = word.split('/').collect();
+    // Prose uses slashes for dates and alternatives (26/10, lib.rs/main.rs).
+    // A bare name (server.mjs) may live in any folder the map does not cover.
+    parts.len() >= 2
+        && parts.iter().all(|part| !part.is_empty())
+        && mapped(parts[parts.len() - 1])
+        // Folders have no extension: `legacy.py/main.rs` is two files, not a path.
+        && parts[..parts.len() - 1].iter().all(|part| {
+            !part
+                .rsplit_once('.')
+                .is_some_and(|(stem, ext)| !stem.is_empty() && !ext.is_empty())
+        })
+}
+
+fn stale_code(store: &Store, now: i64) -> Result<(bool, Vec<StaleCode>), MaintainError> {
+    let root = workspace_root(&store.path);
+    let Some(files) = code_map(&root) else {
+        return Ok((false, Vec::new()));
+    };
+    let mut projects: BTreeMap<String, PathBuf> = crate::discover::discover(&root)
+        .projects
+        .into_iter()
+        .map(|p| (p.name, PathBuf::from(p.root)))
+        .collect();
+    if let Ok(config) = crate::config::Config::load(&root) {
+        projects.extend(config.projects.into_iter().map(|p| (p.name, p.root)));
+    }
+    let mut roots = vec![root.clone()];
+    roots.extend(projects.values().map(|p| root.join(p)));
+    roots.sort();
+    roots.dedup();
+    let mut stmt = store.conn.prepare("SELECT id, kind, title, body, scope FROM items WHERE status = 'active' AND (expires_at IS NULL OR expires_at > ?1) ORDER BY id")?;
+    let rows = stmt.query_map([now], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+        ))
+    })?;
+    let mut findings = Vec::new();
+    for row in rows {
+        let (id, kind, title, body, scope) = row?;
+        // A scoped project must itself have mapped files.
+        if let Some(project) = scope.strip_prefix("project:") {
+            let Some(folder) = projects.get(project) else {
+                continue;
+            };
+            if !files
+                .iter()
+                .any(|f| Path::new(f).starts_with(folder.strip_prefix(".").unwrap_or(folder)))
+            {
+                continue;
+            }
+        }
+        let text = format!("{title}\n{body}");
+        let paths: Vec<_> = text
+            .split(|c: char| c.is_whitespace() || "`\"'()[]{}<>,;".contains(c))
+            .map(|w| w.trim_end_matches(['.', ':', '!']).trim_start_matches("./"))
+            .filter(|w| code_path(w))
+            .collect();
+        let known = |path: &str| {
+            files
+                .iter()
+                .any(|f| crate::cue::ends_with_component(f, path))
+        };
+        let mut missing: Vec<String> = paths
+            .iter()
+            .filter(|p| !known(p))
+            .filter(|p| {
+                // An explicit project prefix must be covered, even for global items.
+                projects.values().all(|folder| {
+                    let folder = folder.strip_prefix(".").unwrap_or(folder);
+                    !Path::new(p).starts_with(folder)
+                        || files.iter().any(|f| Path::new(f).starts_with(folder))
+                })
+            })
+            .filter(|p| {
+                roots
+                    .iter()
+                    .all(|r| matches!(r.join(p).try_exists(), Ok(false)))
+            })
+            .map(|p| (*p).to_owned())
+            .collect();
+        missing.sort();
+        missing.dedup();
+        if !missing.is_empty() {
+            findings.push(StaleCode {
+                id,
+                kind,
+                title,
+                missing,
+            });
+        }
+    }
+    Ok((true, findings))
 }
 
 #[derive(Debug, Default)]
@@ -64,7 +218,7 @@ fn normalized(text: &str) -> String {
 }
 
 /// Words of 4+ letters, lowercase: enough to compare two notes without noise.
-fn words(text: &str) -> std::collections::BTreeSet<String> {
+pub(crate) fn words(text: &str) -> std::collections::BTreeSet<String> {
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|w| w.chars().count() >= 4)
         .map(str::to_lowercase)
@@ -72,7 +226,7 @@ fn words(text: &str) -> std::collections::BTreeSet<String> {
 }
 
 /// Share of words in common (Jaccard).
-fn similarity(
+pub(crate) fn similarity(
     a: &std::collections::BTreeSet<String>,
     b: &std::collections::BTreeSet<String>,
 ) -> f64 {
@@ -229,7 +383,12 @@ pub const SIMILAR_MIN: f64 = 0.28;
 
 /// What `elo maintain` would do. Reads only.
 pub fn plan(store: &Store, now: i64) -> Result<Plan, MaintainError> {
-    let mut plan = Plan::default();
+    let (map_synced, stale_code) = stale_code(store, now)?;
+    let mut plan = Plan {
+        map_synced,
+        stale_code,
+        ..Plan::default()
+    };
     let mut groups: BTreeMap<(String, String, String), Vec<(i64, String)>> = BTreeMap::new();
     let mut stmt = store.conn.prepare(
         "SELECT id, kind, scope, body, updated_at, expires_at, title FROM items WHERE status = 'active'",
@@ -468,6 +627,22 @@ pub fn report(plan: &Plan, applied: Option<&Applied>) -> String {
             ));
         }
     }
+    out.push_str(&format!(
+        "stale code (read-only): {}\n",
+        plan.stale_code.len()
+    ));
+    if !plan.map_synced {
+        out.push_str("  code map not synchronized; run elo map sync\n");
+    }
+    for item in &plan.stale_code {
+        out.push_str(&format!(
+            "  {} [{}] {}: {}\n",
+            item.id,
+            item.kind,
+            item.title,
+            item.missing.join(", ")
+        ));
+    }
     match applied {
         None => out.push_str("nothing was changed; to apply: elo maintain --apply\n"),
         Some(a) => {
@@ -568,6 +743,9 @@ struct CatalogItem {
 struct CatalogResponse {
     items: Vec<CatalogItem>,
     next_cursor: i64,
+    stale_code: Vec<StaleCode>,
+    /// False when the map is absent, empty or unreadable: `stale_code` then proves nothing.
+    map_synced: bool,
 }
 
 /// Returns up to 30 active items, sorted by maintenance priority.
@@ -662,9 +840,12 @@ pub fn catalog(store: &Store, cursor: i64) -> Result<String, MaintainError> {
     } else {
         -1
     };
+    let (map_synced, stale_code) = stale_code(store, now_seconds())?;
     Ok(serde_json::to_string(&CatalogResponse {
         items: page,
         next_cursor,
+        stale_code,
+        map_synced,
     })?)
 }
 

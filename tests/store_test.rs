@@ -175,6 +175,7 @@ fn full_text_search_tracks_updates_and_deletes() {
         .unwrap();
     assert_eq!(store.search("Original").unwrap(), vec!["item-1"]);
     let conn = Connection::open(store.path()).unwrap();
+    elo_ctx::store::register_functions(&conn).unwrap();
     conn.execute(
         "UPDATE items SET title = 'Replacement' WHERE id = 'item-1'",
         [],
@@ -262,7 +263,10 @@ fn version_five_gains_optional_index_without_migration() {
     drop(store);
     for _ in 0..2 {
         let store = Store::open(dir.path()).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 6);
+        assert_eq!(
+            store.schema_version().unwrap(),
+            elo_ctx::store::SCHEMA_VERSION
+        );
         assert_eq!(store.unused_windows(1000001, 14)["r"].full_events, 1);
         let index_count: i64 = store.conn.query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='injections_unused_window'",
@@ -281,7 +285,10 @@ fn optional_index_failure_does_not_prevent_opening() {
         .execute_batch("DROP INDEX injections_unused_window; BEGIN IMMEDIATE;")
         .unwrap();
     let reopened = Store::open(dir.path()).unwrap();
-    assert_eq!(reopened.schema_version().unwrap(), 6);
+    assert_eq!(
+        reopened.schema_version().unwrap(),
+        elo_ctx::store::SCHEMA_VERSION
+    );
     assert!(reopened.unused_windows(1000001, 14).is_empty());
     store.conn.execute_batch("ROLLBACK;").unwrap();
     drop(reopened);

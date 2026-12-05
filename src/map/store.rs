@@ -1158,9 +1158,26 @@ impl MapStore {
     }
 
     pub fn entities_containing(&self, name: &str) -> Result<Vec<Entity>, MapError> {
+        use rusqlite::functions::FunctionFlags;
+        let key = crate::identifiers::map_key(name);
+        // Only separators (`_`, `-`): a folded key would be empty and match every name.
+        if key.is_empty() {
+            return self.query_entities(
+                "SELECT id, kind, name, file, line, container FROM entities WHERE name LIKE ?1 ESCAPE '\\' ORDER BY file, line LIMIT 1000",
+                params![format!("%{}%", like_escape(name))],
+            );
+        }
+        self.conn.create_scalar_function(
+            "elo_map_key",
+            1,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| Ok(crate::identifiers::map_key(&ctx.get::<String>(0)?)),
+        )?;
         self.query_entities(
-            "SELECT id, kind, name, file, line, container FROM entities WHERE name LIKE ?1 ESCAPE '\\' ORDER BY file, line LIMIT 1000",
-            params![format!("%{}%", like_escape(name))],
+            "SELECT id, kind, name, file, line, container FROM entities
+             WHERE instr(elo_map_key(name), ?1) > 0
+             ORDER BY (name = ?2) DESC, (instr(name, ?2) > 0) DESC, file, line LIMIT 1000",
+            params![key, name],
         )
     }
 

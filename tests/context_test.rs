@@ -441,7 +441,9 @@ fn explain_last_reads_only_the_end_of_a_large_log() {
         "{shown}"
     );
     assert!(shown.contains("R1  [rule · global]"), "{shown}");
-    assert!(!shown.contains("veja ]"), "{shown}");
+    let (report, rendered) = shown.split_once("rendered:\n").unwrap();
+    assert!(!report.contains("veja ]"), "{shown}");
+    assert!(rendered.contains("R1: veja ] L1: aqui"), "{shown}");
     let old = elo(
         dir.path(),
         &["explain", "--last", "--session", "antiga-unica"],

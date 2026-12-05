@@ -207,6 +207,13 @@ enum Command {
         #[arg(long = "apply", alias = "aplicar")]
         apply: bool,
     },
+    /// Show counted context savings (last seven days by default).
+    Gain {
+        #[arg(long, default_value = "7d", allow_hyphen_values = true, value_parser = elo_ctx::gain::parse_since)]
+        since: i64,
+        #[arg(long)]
+        json: bool,
+    },
     /// Show the local scoreboard (SPEC §6.5).
     Stats {
         /// Only records at or after this unix timestamp (seconds).
@@ -611,6 +618,23 @@ fn execute(cli: Cli) -> Result<ExitCode, AppError> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Command::Gain { since, json } => {
+            let root = resolve_root()?;
+            let store = elo_ctx::store::Store::open_read_only(root.as_path())?;
+            let gain = store.gain(since, &elo_ctx::store::data_dir(root.as_path()))?;
+            let text = if json {
+                serde_json::to_string_pretty(&gain)
+                    .map_err(|e| AppError::Internal(e.to_string()))?
+            } else {
+                gain.text()
+            };
+            let mut out = std::io::stdout().lock();
+            write!(out, "{text}")?;
+            if !text.ends_with('\n') {
+                writeln!(out)?;
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Stats { since, by } => {
             let resolved = resolve_root()?;
             let root = resolved.as_path();
@@ -808,6 +832,20 @@ fn run_add(root: &Path, entry: elo_ctx::write::NewEntry) -> Result<ExitCode, App
     let kind = entry.kind.clone();
     let id = elo_ctx::write::add(&mut store, &entry)?;
     println!("added {kind} {id}");
+    let similar = elo_ctx::write::similar_after_add(&store, &id, &entry);
+    if !similar.is_empty() {
+        let mut err = std::io::stderr().lock();
+        for item in &similar {
+            let score = format!("{:.2}", item.score);
+            let title = item.title.split_whitespace().collect::<Vec<_>>().join(" ");
+            let _ = writeln!(
+                err,
+                "similar: {} ({}) {title} (score {score})",
+                item.id, item.kind
+            );
+        }
+        let _ = writeln!(err, "hint: if the new item replaces one of them, run elo supersede <old-id> {id} (same kind, compatible scope); otherwise elo forget <old-id>");
+    }
     Ok(ExitCode::SUCCESS)
 }
 

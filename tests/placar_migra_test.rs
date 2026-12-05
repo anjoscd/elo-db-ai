@@ -11,8 +11,8 @@ fn v4_store() -> TempDir {
 }
 
 #[test]
-fn schema_is_version_6() {
-    assert_eq!(SCHEMA_VERSION, 6);
+fn schema_is_version_7() {
+    assert_eq!(SCHEMA_VERSION, 7);
 }
 
 #[test]
@@ -53,7 +53,7 @@ fn hook_open_never_migrates_an_old_schema() {
     match Store::open_no_migrate(dir.path()) {
         Err(StoreError::MigrationPending {
             found: 3,
-            supported: 6,
+            supported: SCHEMA_VERSION,
         }) => {}
         other => panic!("expected MigrationPending, got {:?}", other.map(|_| ())),
     }
@@ -104,7 +104,7 @@ fn busy_migration_lock_fails_fast_instead_of_hanging() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(version, "6");
+    assert_eq!(version, SCHEMA_VERSION.to_string());
 }
 
 #[test]

@@ -493,3 +493,96 @@ fn hook_never_delivers_superseded_expired_or_archived() {
         "{out}"
     );
 }
+
+#[test]
+fn add_similarity_filters_candidates_and_limits_results() {
+    use elo_ctx::write::similar_after_add;
+    let (_dir, mut store) = store();
+    let text = "Database connection pooling improves server performance";
+    let new = entry("note", "project:app", "Database connection pooling", text);
+    for (id, scope, state) in [
+        ("archived", "project:app", "archived"),
+        ("superseded", "project:app", "superseded"),
+        ("expired", "project:app", "expired"),
+        ("elapsed", "project:app", "active"),
+        ("other", "project:other", "active"),
+        ("global", "global", "active"),
+        ("local", "project:app", "active"),
+    ] {
+        let mut old = entry("note", scope, &new.title, text);
+        old.id = Some(id.into());
+        add_at(&mut store, &old, NOW).unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE items SET status = ?1, expires_at = ?2 WHERE id = ?3",
+                rusqlite::params![state, if id == "elapsed" { Some(1_i64) } else { None }, id],
+            )
+            .unwrap();
+    }
+    let id = add_at(&mut store, &new, NOW).unwrap();
+    let matches = similar_after_add(&store, &id, &new);
+    assert_eq!(
+        matches.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        ["global", "local"]
+    );
+    assert!(matches.iter().all(|m| m.score == 1.0));
+    for n in 0..25 {
+        let mut old = new.clone();
+        old.id = Some(format!("candidate-{n:02}"));
+        add_at(&mut store, &old, NOW).unwrap();
+    }
+    let matches = similar_after_add(&store, &id, &new);
+    assert_eq!(matches.len(), 3);
+    assert_eq!(matches[0].id, "candidate-00");
+    let mut punctuation = new.clone();
+    punctuation.title = "\" OR : * ( )".into();
+    assert!(similar_after_add(&store, &id, &punctuation).is_empty());
+    punctuation.title = "\" : * ( )".into();
+    assert!(similar_after_add(&store, &id, &punctuation).is_empty());
+}
+
+#[test]
+fn similarity_failure_does_not_undo_a_successful_add() {
+    let (_dir, mut store) = store();
+    let new = entry(
+        "note",
+        "global",
+        "Database pooling",
+        "Database connection pooling",
+    );
+    let id = add_at(&mut store, &new, NOW).unwrap();
+    store.conn.execute_batch("DROP TABLE items_fts").unwrap();
+    assert!(elo_ctx::write::similar_after_add(&store, &id, &new).is_empty());
+    assert_eq!(status(&store, &id), "active");
+}
+
+#[test]
+fn an_identical_body_of_short_words_is_still_similar() {
+    use elo_ctx::write::similar_after_add;
+    let (_dir, mut store) = store();
+    let mut old = entry("note", "global", "TLS", "Use TLS");
+    old.id = Some("old".into());
+    add_at(&mut store, &old, NOW).unwrap();
+    let new = entry("note", "global", "TLS", "Use TLS");
+    let id = add_at(&mut store, &new, NOW).unwrap();
+    let matches = similar_after_add(&store, &id, &new);
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].id, "old");
+    assert_eq!(matches[0].score, 1.0);
+}
+
+#[test]
+fn an_identical_body_in_another_unicode_form_is_still_similar() {
+    use elo_ctx::write::similar_after_add;
+    let (_dir, mut store) = store();
+    let mut old = entry("note", "global", "Até", "Até já");
+    old.id = Some("old".into());
+    add_at(&mut store, &old, NOW).unwrap();
+    // Same text, decomposed (as macOS may send it).
+    let new = entry("note", "global", "Até", "Ate\u{301} ja\u{301}");
+    let id = add_at(&mut store, &new, NOW).unwrap();
+    let matches = similar_after_add(&store, &id, &new);
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].score, 1.0);
+}

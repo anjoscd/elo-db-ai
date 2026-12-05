@@ -292,6 +292,9 @@ pub fn last_report(root: &Path, session: Option<&str>) -> String {
         }
     }
     let _ = writeln!(out, "as index ({}): {}", pointers.len(), list(&pointers));
+    if !rendered.is_empty() {
+        let _ = writeln!(out, "rendered:\n{rendered}");
+    }
     for key in ["reason", "reasons", "motivo"] {
         if !record[key].is_null() {
             let _ = writeln!(out, "reason: {}", record[key]);

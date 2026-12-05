@@ -1246,6 +1246,60 @@ mod tests {
     use super::{has_word, prose, safe_relative, under};
 
     #[test]
+    fn an_excerpt_longer_than_the_body_is_not_sent() {
+        let (mut fx, ev) = prompt_fixture();
+        fx.config.hook.full_max_bytes = 100;
+        fx.items.truncate(1);
+        fx.items[0].kind = Kind::Rule;
+        fx.items[0].body = "x".repeat(150);
+        let ids = fx.items.iter().map(|i| i.id.clone()).collect();
+        let selection = Selection::new(&fx, &ev, ids, vec![]);
+        let output = render(&fx, &ev, &selection);
+        assert!(output.contains(&"x".repeat(150)), "{output}");
+        assert!(!output.contains("(full: elo context"), "{output}");
+    }
+
+    #[test]
+    fn layered_rendering_and_packing() {
+        let (mut fx, ev) = prompt_fixture();
+        fx.config.hook.full_max_bytes = 360;
+        let opening = "This opening sentence has enough bytes to stand alone as a useful summary.";
+        let body = format!("{opening} {}", "hidden detail ".repeat(100));
+        fx.items.truncate(3);
+        for item in &mut fx.items {
+            item.kind = Kind::Rule;
+            item.body = body.clone();
+        }
+        let ids = fx.items.iter().map(|i| i.id.clone()).collect();
+        let selection = Selection::new(&fx, &ev, ids, vec![]);
+        let output = render(&fx, &ev, &selection);
+        assert!(output.contains(&format!(
+            "{opening}… (full: elo context global --ids note-0)"
+        )));
+        assert!(!output.contains("hidden detail"));
+        fx.items[0].kind = Kind::Law;
+        fx.items[1].body = "Short body.".into();
+        let output = render(&fx, &ev, &selection);
+        assert!(output.contains(&body));
+        assert!(output.contains("note-1: Short body.\n"));
+        fx.config.hook.full_max_bytes = 0;
+        assert!(render(&fx, &ev, &selection).contains(&format!("note-2: {body}\n")));
+
+        for item in &mut fx.items {
+            item.kind = Kind::Rule;
+            item.body = body.clone();
+        }
+        fx.config.workspace.full_min_score = 0.0;
+        fx.config.workspace.budget_bytes = 1800;
+        let legacy = E1.select(&fx, &ev, &mut SessionState::default());
+        fx.config.hook.full_max_bytes = 360;
+        let layered = E1.select(&fx, &ev, &mut SessionState::default());
+        assert!(layered.full_ids.len() > legacy.full_ids.len());
+        assert_eq!(layered.used_bytes, render(&fx, &ev, &layered).len());
+        assert!(layered.used_bytes <= 1800);
+    }
+
+    #[test]
     fn abstention_preserves_laws_paths_and_legacy_events() {
         let (mut fx, mut ev) = prompt_fixture();
         fx.items[0].kind = Kind::Law;
@@ -1461,6 +1515,8 @@ mod tests {
     fn note_fixture(rules: usize, benchmark: bool) -> (Fixture, Event) {
         let mut fx = super::super::load_fixture("bench/fixture/v0").unwrap();
         fx.config.workspace.min_score = 0.0;
+        // These policy fixtures exercise legacy full-body packing.
+        fx.config.hook.full_max_bytes = 0;
         fx.config.workspace.full_notes_max = 1;
         let note_base = fx
             .items
@@ -2625,6 +2681,8 @@ mod tests {
         ev.cwd = ".".into();
         fx.config.workspace.full_min_score = 0.0;
         fx.config.workspace.min_score = 0.0;
+        // These policy fixtures exercise legacy full-body packing.
+        fx.config.hook.full_max_bytes = 0;
         fx.config.workspace.full_notes_max = 1;
         let (base, _) = prompt_fixture();
         let make = |id: &str, kind: Kind, scope: &str, importance: f64| {

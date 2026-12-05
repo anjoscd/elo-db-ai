@@ -52,14 +52,29 @@ fn match_expression(text: &str) -> Option<String> {
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
         .map(|w| {
-            if w.chars().count() >= 4 {
-                format!("\"{w}\"*")
+            let original = quoted_word(w);
+            let parts = crate::identifiers::parts(w);
+            if parts.len() > 1 {
+                let expanded = parts
+                    .iter()
+                    .map(|p| quoted_word(p))
+                    .collect::<Vec<_>>()
+                    .join(" AND ");
+                format!("({original} OR ({expanded}))")
             } else {
-                format!("\"{w}\"")
+                original
             }
         })
         .collect();
-    (!words.is_empty()).then(|| words.join(" "))
+    (!words.is_empty()).then(|| words.join(" AND "))
+}
+
+fn quoted_word(word: &str) -> String {
+    if word.chars().count() >= 4 {
+        format!("\"{word}\"*")
+    } else {
+        format!("\"{word}\"")
+    }
 }
 
 fn snippet(body: &str) -> String {
@@ -85,7 +100,7 @@ pub fn recall(store: &Store, query: &Query, now: i64) -> Result<Vec<Hit>, Recall
     let expression = match_expression(&query.text).ok_or(RecallError::EmptyQuery)?;
     let mut sql = String::from(
         "SELECT i.id, i.kind, i.scope, i.body, i.importance, i.created_at, i.updated_at, \
-         i.expires_at, i.status, i.superseded_by, bm25(items_fts, 2.0, 1.0) \
+         i.expires_at, i.status, i.superseded_by, bm25(items_fts, 2.0, 1.0, 0.5) \
          FROM items_fts JOIN items i ON i.rowid = items_fts.rowid WHERE items_fts MATCH ?1",
     );
     let mut params: Vec<&str> = vec![&expression];

@@ -13,7 +13,7 @@ pub const DATA_DIR: &str = ".elo";
 pub const DB_FILE: &str = "elo.db";
 
 /// Schema version written by this build.
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -97,6 +97,50 @@ CREATE TRIGGER IF NOT EXISTS items_after_update AFTER UPDATE ON items BEGIN
     INSERT INTO items_fts(rowid, title, body) VALUES (new.rowid, new.title, new.body);
 END;
 "#;
+
+/// Version 7: derived identifier parts, rebuilt atomically for existing items.
+const V7_SQL: &str = r#"
+DROP TRIGGER IF EXISTS items_after_insert;
+DROP TRIGGER IF EXISTS items_after_update;
+DROP TRIGGER IF EXISTS items_after_delete;
+DROP TRIGGER IF EXISTS items_after_move;
+DROP TABLE items_fts;
+CREATE VIRTUAL TABLE items_fts USING fts5(title, body, parts);
+INSERT INTO items_fts(rowid, title, body, parts)
+    SELECT rowid, title, body, elo_identifier_parts(title || ' ' || body) FROM items;
+CREATE TRIGGER items_after_insert AFTER INSERT ON items BEGIN
+    INSERT INTO items_fts(rowid, title, body, parts)
+    VALUES (new.rowid, new.title, new.body, elo_identifier_parts(new.title || ' ' || new.body));
+END;
+CREATE TRIGGER items_after_delete AFTER DELETE ON items BEGIN
+    DELETE FROM items_fts WHERE rowid = old.rowid;
+END;
+CREATE TRIGGER items_after_update AFTER UPDATE OF title, body ON items BEGIN
+    -- The move trigger may have run first for the same statement.
+    DELETE FROM items_fts WHERE rowid IN (old.rowid, new.rowid);
+    INSERT INTO items_fts(rowid, title, body, parts)
+    VALUES (new.rowid, new.title, new.body, elo_identifier_parts(new.title || ' ' || new.body));
+END;
+-- A row that only changes identity (rowid, _rowid_ or oid) keeps its text: move it
+-- without the function, so plain connections can still update other columns.
+CREATE TRIGGER items_after_move AFTER UPDATE ON items
+WHEN old.rowid IS NOT new.rowid AND old.title IS new.title AND old.body IS new.body BEGIN
+    UPDATE items_fts SET rowid = new.rowid WHERE rowid = old.rowid;
+END;
+"#;
+
+/// Registers functions required by item-write triggers on an external connection.
+pub fn register_functions(conn: &Connection) -> rusqlite::Result<()> {
+    use rusqlite::functions::FunctionFlags;
+    conn.create_scalar_function(
+        "elo_identifier_parts",
+        1,
+        FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DETERMINISTIC
+            | FunctionFlags::SQLITE_INNOCUOUS,
+        |ctx| Ok(crate::identifiers::index_parts(&ctx.get::<String>(0)?)),
+    )
+}
 
 /// Version 2: append-only scoreboard (SPEC §6.5).
 pub(crate) const V2_SQL: &str = r#"
@@ -209,6 +253,7 @@ impl Store {
         {
             let conn =
                 Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+            register_functions(&conn)?;
             conn.busy_timeout(std::time::Duration::from_secs(5))?;
             if read_schema_version(&conn)? == Some(SCHEMA_VERSION) && feedback_index_valid(&conn)? {
                 ensure_optional_indexes(&conn);
@@ -228,6 +273,7 @@ impl Store {
             flags |= rusqlite::OpenFlags::SQLITE_OPEN_CREATE;
         }
         let mut conn = Connection::open_with_flags(path, flags)?;
+        register_functions(&conn)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         match read_schema_version(&conn)? {
             Some(found) if found > SCHEMA_VERSION => {
@@ -263,6 +309,7 @@ impl Store {
             return Err(StoreError::NotEloStore);
         }
         let conn = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        register_functions(&conn)?;
         // A hook must never freeze the prompt behind a long write.
         conn.busy_timeout(std::time::Duration::from_millis(200))?;
         match read_schema_version(&conn)? {
@@ -296,6 +343,7 @@ impl Store {
             format!("file:{encoded}?mode=ro"),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
         )?;
+        register_functions(&conn)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let store = Self { conn, path };
         let version = store.schema_version()?;
@@ -417,7 +465,7 @@ impl Store {
     pub fn search(&self, query: &str) -> Result<Vec<String>, StoreError> {
         let mut statement = self.conn.prepare(
             "SELECT items.id FROM items_fts JOIN items ON items.rowid = items_fts.rowid \
-             WHERE items_fts MATCH ?1 ORDER BY rank",
+             WHERE items_fts MATCH ?1 ORDER BY bm25(items_fts, 1.0, 1.0, 0.5)",
         )?;
         let rows = statement.query_map([query], |row| row.get::<_, String>(0))?;
         let mut ids = Vec::new();
@@ -504,6 +552,7 @@ fn initialize(conn: &mut Connection) -> Result<(), StoreError> {
     transaction.execute_batch(V4_SQL)?;
     transaction.execute_batch(V5_SQL)?;
     transaction.execute_batch(V6_SQL)?;
+    transaction.execute_batch(V7_SQL)?;
     write_version(&transaction)?;
     transaction.commit()?;
     ensure_optional_indexes(conn);
@@ -531,6 +580,9 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), StoreError> {
     {
         transaction.execute_batch(V6_SQL)?;
         transaction.execute_batch("DROP INDEX IF EXISTS injections_unused_window;")?;
+    }
+    if from < 7 {
+        transaction.execute_batch(V7_SQL)?;
     }
     write_version(&transaction)?;
     transaction.commit()?;

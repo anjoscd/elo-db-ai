@@ -103,9 +103,14 @@ elo explain rule-tests
 elo explain --last
 elo good rule-tests
 elo stats --by kind
+elo gain --since 7d
 ```
 
 `elo bad <id>` registra feedback negativo. `elo supersede <antigo> <novo>` liga uma decisão ou nota à sua substituta; `elo recall <consulta> --history` inclui itens inativos. `elo forget <id>` arquiva o item e preserva seu registro.
+
+O `elo add` salva primeiro e depois avisa até três itens ativos com título e corpo parecidos (ou corpo idêntico), para você substituir ou esquecer o duplicado; nada é mudado sozinho. O `elo recall` e o `elo map query --contains` entendem identificadores: `paymentRetry`, `payment_retry` e `PaymentRetry` acham um ao outro.
+
+Corpos longos que não são lei chegam ao agente em camadas: o gancho manda o título e a frase de abertura com o comando que abre o resto (`… (full: elo context <escopo> --ids <id>)`); leis saem sempre inteiras. `[hook] full_max_bytes` no `elo.toml` define o limite (padrão 360 bytes; 0 manda todo corpo inteiro). O `elo gain` mostra, num período (padrão 7 dias), os bytes entregues, os bytes poupados por ponteiros e resumos (resumo aberto não poupou nada) e o que foi usado; o histórico que ele não consegue provar aparece como não medido, nunca estimado.
 
 `elo add --triggers` define palavras-chave. Para fornecer gatilhos por caminho ou `always`, importe JSONL. Por exemplo, salve esta linha como `memory.jsonl`:
 
@@ -185,7 +190,7 @@ elo shadow calibrate                 # faixas de pontuação x uso observado, pa
 
 Receitas exigem pelo menos dois passos e são armazenadas como notas globais. As opções acima usam os nomes em inglês; os nomes anteriores em português continuam funcionando como aliases.
 
-`elo maintain` mostra um plano. `--apply` primeiro faz backup do banco, depois tenta substituições válidas de duplicados, marca itens expirados e remove registros automáticos de uso antigos ou órfãos. Decisões, notas, leis e regras semelhantes são sugestões para revisão manual (`elo supersede` para decisões e notas, `elo forget` para leis e regras); leis duplicadas são informadas sem consolidação automática. Ele também aponta itens cujo próprio texto diz que substituem outro ("substitui", "replaces", "supersedes", "revoga", "revokes", sem "não", "not", "never" ou "nunca" logo antes, seguido em até 120 caracteres pelo id de um item mais antigo, ou por um trecho entre aspas do título ou id dele, ou de pelo menos 12 caracteres do texto; lei substitui lei ou regra, os outros tipos só o mesmo tipo, no mesmo escopo ou com um deles global) enquanto o antigo continua ativo e, à parte, itens que dizem ajustar outro ("ajusta", "corrige", "amends", "adjusts"), em que os dois continuam ativos. Nada disso é aplicado pelo `--apply`.
+`elo maintain` mostra um plano. Ele também lista itens ativos que citam um arquivo de código que sumiu do mapa e do disco (só caminhos com pasta e extensão que o mapa lê; nomes de função não são julgados), sem mudar nada. `--apply` primeiro faz backup do banco, depois tenta substituições válidas de duplicados, marca itens expirados e remove registros automáticos de uso antigos ou órfãos. Decisões, notas, leis e regras semelhantes são sugestões para revisão manual (`elo supersede` para decisões e notas, `elo forget` para leis e regras); leis duplicadas são informadas sem consolidação automática. Ele também aponta itens cujo próprio texto diz que substituem outro ("substitui", "replaces", "supersedes", "revoga", "revokes", sem "não", "not", "never" ou "nunca" logo antes, seguido em até 120 caracteres pelo id de um item mais antigo, ou por um trecho entre aspas do título ou id dele, ou de pelo menos 12 caracteres do texto; lei substitui lei ou regra, os outros tipos só o mesmo tipo, no mesmo escopo ou com um deles global) enquanto o antigo continua ativo e, à parte, itens que dizem ajustar outro ("ajusta", "corrige", "amends", "adjusts"), em que os dois continuam ativos. Nada disso é aplicado pelo `--apply`.
 
 `elo maintain review` lista as propostas enviadas pelo agente via MCP. Cada uma foi validada no envio e é validada de novo antes de ser aplicada, numa única transação; só gatilhos ou escopo mudam, nunca título ou corpo. `elo shadow calibrate` lê o registro local da sombra, que anota se o seletor teria ficado em silêncio em cada pedido, e mostra, por faixa de pontuação, com que frequência algo foi usado e a proporção de relatos `ignored` do agente para itens entregues no mesmo evento (`n/a` sem relatos).
 

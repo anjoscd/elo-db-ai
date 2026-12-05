@@ -285,6 +285,7 @@ Mais opções de cada ferramenta (arquivos por projeto, exportação de regras, 
 | Guardar uma lei (só você pode) | `elo add law --as-user ...` |
 | Buscar na memória | `elo recall "deploy"` |
 | Ver por que algo foi enviado | `elo explain --last` |
+| Ver quanto a memória poupou | `elo gain` |
 | Indexar o código | `elo map sync` |
 | Quem chama uma função | `elo map query --calls authenticate` |
 | O que um diff toca | `elo map diff --base main` |

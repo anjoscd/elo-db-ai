@@ -277,7 +277,7 @@ CREATE INDEX IF NOT EXISTS item_access_item ON item_access(item_id);";
 
 /// Records that the agent opened items it had been pointed to shortly before in this
 /// session: once per session and item (a later open moves the time forward), only for
-/// items delivered as a pointer in the last [`OPEN_WINDOW`] events of the same session
+/// pointer or summarized full deliveries in the last [`OPEN_WINDOW`] events of the same session
 /// whose text (its first [`SHOWN_PREFIX`] characters) appears in `shown`, the tool output.
 /// Same opening, timeout and schema check as [`record`].
 pub fn record_opens(
@@ -294,6 +294,7 @@ pub fn record_opens(
         root.join(DATA_DIR).join(DB_FILE),
         OpenFlags::SQLITE_OPEN_READ_WRITE,
     )?;
+    crate::store::register_functions(&conn)?;
     conn.busy_timeout(Duration::from_millis(100))?;
     let version: String = conn.query_row(
         "SELECT value FROM meta WHERE key='schema_version'",
@@ -305,19 +306,39 @@ pub fn record_opens(
     }
     let seq = i64::try_from(seq).unwrap_or(i64::MAX);
     let lower = seq.saturating_sub(i64::try_from(OPEN_WINDOW).unwrap_or(i64::MAX));
+    // Same limit the hook used: without elo.toml that is the default, not "off".
+    let limit = crate::config::Config::load(root)
+        .map(|c| c.hook.full_max_bytes)
+        .unwrap_or_else(|_| crate::config::Config::default().hook.full_max_bytes);
+    // Full deliveries retain their accounting; only long non-laws offer a summary open.
     // Read first: no write transaction unless one of the ids was pointed to and shown.
     let opened: Vec<String> = {
         let mut query = conn.prepare(
-            "SELECT t.body FROM items t WHERE t.id = ?2 AND EXISTS (SELECT 1 FROM injections i
+            "SELECT t.body, t.kind, t.scope, EXISTS (SELECT 1 FROM injections i
              WHERE i.session_id = ?1 AND i.item_id = ?2 AND i.mode = 'pointer'
+             AND i.event_seq >= ?3 AND i.event_seq < ?4)
+             FROM items t WHERE t.id = ?2 AND EXISTS (SELECT 1 FROM injections i
+             WHERE i.session_id = ?1 AND i.item_id = ?2
+             AND (i.mode = 'pointer' OR (i.mode = 'full' AND i.via = 'prompt'))
              AND i.event_seq >= ?3 AND i.event_seq < ?4)",
         )?;
         let mut opened = Vec::new();
         for id in ids {
-            let body: Option<String> = query
-                .query_row(rusqlite::params![session, id, lower, seq], |r| r.get(0))
+            let row: Option<(String, String, String, bool)> = query
+                .query_row(rusqlite::params![session, id, lower, seq], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
                 .optional()?;
-            let Some(body) = body else { continue };
+            let Some((body, kind, scope, pointed)) = row else {
+                continue;
+            };
+            // A full delivery leaves something to open only when it went out as an excerpt.
+            if !pointed
+                && crate::bench::selector::excerpt_text(kind == "law", &body, &scope, id, limit)
+                    .is_none()
+            {
+                continue;
+            }
             let text = collapse(&body);
             let prefix: String = text.chars().take(SHOWN_PREFIX).collect();
             if !prefix.is_empty() && shown.contains(&prefix) {
@@ -410,6 +431,7 @@ pub fn record(
         OpenFlags::SQLITE_OPEN_READ_WRITE,
     )?;
     // Short wait: parallel tools write at the same time; never long enough to stall a hook.
+    crate::store::register_functions(&conn)?;
     conn.busy_timeout(Duration::from_millis(100))?;
     let version: String = conn.query_row(
         "SELECT value FROM meta WHERE key='schema_version'",
@@ -700,6 +722,7 @@ pub fn record_response(
         OpenFlags::SQLITE_OPEN_READ_WRITE,
     )?;
     // Short wait: parallel tools write at the same time; never long enough to stall a hook.
+    crate::store::register_functions(&conn)?;
     conn.busy_timeout(Duration::from_millis(100))?;
     let version: String = conn.query_row(
         "SELECT value FROM meta WHERE key='schema_version'",
@@ -730,6 +753,7 @@ pub fn record_response(
     let mut signals = Vec::new();
     for row in rows {
         let (delivery, id, kind, scope, body) = row?;
+        // Keep the same evidence threshold regardless of the delivery's summary length.
         if response_uses(&id, &body, response) {
             signals.push((delivery, id, kind, scope));
         }

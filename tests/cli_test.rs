@@ -89,3 +89,57 @@ fn closed_stdout_exits_successfully() {
         assert!(output.stderr.is_empty());
     }
 }
+
+#[test]
+fn add_warns_on_stderr_without_changing_stdout() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(elo(dir.path())
+        .arg("init")
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let add = |id: &str, body: &str| {
+        elo(dir.path())
+            .args([
+                "add",
+                "note",
+                "--scope",
+                "global",
+                "--title",
+                "Database connection pooling",
+                "--body",
+                body,
+                "--id",
+                id,
+            ])
+            .output()
+            .unwrap()
+    };
+    let body = "Database connection pooling improves server performance";
+    let first = add("old", body);
+    assert!(first.status.success());
+    assert!(first.stderr.is_empty());
+    let second = add(
+        "new",
+        "Database connection pooling improves server performance greatly",
+    );
+    assert!(second.status.success());
+    assert_eq!(
+        String::from_utf8(second.stdout).unwrap(),
+        "added note new\n"
+    );
+    let warning = String::from_utf8(second.stderr).unwrap();
+    assert!(
+        warning.contains("similar: old (note) Database connection pooling (score 0.86)"),
+        "{warning}"
+    );
+    assert!(warning.contains("elo supersede <old-id> new"));
+    assert!(!warning.contains("similar: new"));
+    let different = add(
+        "different",
+        "Garden flowers require sunlight watering regularly",
+    );
+    assert!(different.status.success());
+    assert!(different.stderr.is_empty());
+}

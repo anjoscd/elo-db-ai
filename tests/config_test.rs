@@ -140,3 +140,18 @@ fn full_min_score_defaults_overrides_and_validation() {
         ));
     }
 }
+
+#[test]
+fn hook_summary_limit_defaults_and_can_be_disabled() {
+    assert_eq!(parse("").unwrap().hook.full_max_bytes, 360);
+    for limit in [0, 100, 900] {
+        assert_eq!(
+            parse(&format!("[hook]\nfull_max_bytes = {limit}\n"))
+                .unwrap()
+                .hook
+                .full_max_bytes,
+            limit
+        );
+    }
+    assert!(parse("[hook]\nfull_max_bytes = -1").is_err());
+}
