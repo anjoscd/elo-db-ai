@@ -103,6 +103,7 @@ pub fn aggregate(
             worktrees,
         );
         let ev = Event {
+            source: None,
             id: format!("{}:{}", record.session_id, record.event_seq),
             event_type: record.event_type,
             session_id: record.session_id,

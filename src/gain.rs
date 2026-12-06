@@ -22,7 +22,9 @@ pub struct Gain {
     pub token_rule: &'static str,
     pub pointer_saved_bytes: Option<u64>,
     pub summarized_saved_bytes: Option<u64>,
-    pub saved_bytes: Option<u64>,
+    pub saved_bytes: Option<i64>,
+    pub law_title_items: u64,
+    pub law_title_saved_bytes: i64,
     /// Pointer deliveries left out of the sum: the body changed (or the item went) since.
     pub pointer_unmeasured: u64,
     /// Summarized full deliveries counted, and those left out for the same reason.
@@ -79,6 +81,7 @@ impl Store {
                     average_bytes: (content > 0).then(|| bytes as f64 / content as f64),
                     approximate_tokens: bytes as f64 / 4.0, token_rule: "bytes / 4",
                     pointer_saved_bytes: None, summarized_saved_bytes: None, saved_bytes: None,
+                    law_title_items: 0, law_title_saved_bytes: 0,
                     pointer_unmeasured: 0, summarized_items: 0, summarized_unmeasured: 0,
                     full_items: 0, pointers_offered: 0, pointer_session_items: 0, pointers_opened: None,
                     auto_used: 0, usage_rate: None, laws: 0, laws_prompt: 0, laws_path: 0,
@@ -279,10 +282,15 @@ impl Store {
             g.summarized_items = 0;
             g.summarized_unmeasured = 0;
         }
+        if version >= 8 {
+            (g.law_title_items, g.law_title_saved_bytes) = self.conn.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(full_bytes - title_bytes),0) FROM law_titles WHERE at >= ?1",
+                [since], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        }
         g.saved_bytes = g
             .pointer_saved_bytes
             .zip(g.summarized_saved_bytes)
-            .map(|(a, b)| a + b);
+            .map(|(a, b)| a as i64 + b as i64 + g.law_title_saved_bytes);
         Ok(g)
     }
 }
@@ -307,10 +315,10 @@ impl Gain {
             .map_or(self.since.to_string(), |d| {
                 d.format("%Y-%m-%d %H:%M UTC").to_string()
             });
-        format!("ELO gain since {}{}\nRequests: {} seen, {} with content, {} abstentions\nInjected: {} bytes; {} average per request with content\nTokens: ≈{:.1} (bytes / 4)\nSaved bytes: {} (unopened pointer bodies: {}{}; summarized bodies: {}{})\nItems: {} full, {} pointers offered\nPointers opened: {} of {} distinct session/item pairs\nDetected use: {} deliveries; rate {} (all delivered items)\nLaws: {} full; {} prompt origin, {} touched file\n{}\n",
+        format!("ELO gain since {}{}\nRequests: {} seen, {} with content, {} abstentions\nInjected: {} bytes; {} average per request with content\nTokens: ≈{:.1} (bytes / 4)\nSaved bytes: {} (unopened pointer bodies: {}{}; summarized bodies: {}{}; law titles: {} bytes in {} deliveries)\nItems: {} full, {} pointers offered\nPointers opened: {} of {} distinct session/item pairs\nDetected use: {} deliveries; rate {} (all delivered items)\nLaws: {} full; {} prompt origin, {} touched file\n{}\n",
             since, if self.requests_seen == 0 { " — no data" } else { "" },
             self.requests_seen, self.requests_with_content, self.abstentions,
-            self.injected_bytes, average, self.approximate_tokens, number(self.saved_bytes), number(self.pointer_saved_bytes), skipped(self.pointer_unmeasured), self.summarized_saved_bytes.map_or("not measured".to_string(), |n| format!("{} in {} items", number(Some(n)), self.summarized_items)), skipped(self.summarized_unmeasured),
+            self.injected_bytes, average, self.approximate_tokens, self.saved_bytes.map_or("not measured".into(), |n| n.to_string()), number(self.pointer_saved_bytes), skipped(self.pointer_unmeasured), self.summarized_saved_bytes.map_or("not measured".to_string(), |n| format!("{} in {} items", number(Some(n)), self.summarized_items)), skipped(self.summarized_unmeasured), self.law_title_saved_bytes, self.law_title_items,
             self.full_items, self.pointers_offered, number(self.pointers_opened), self.pointer_session_items,
             self.auto_used, rate, self.laws, self.laws_prompt, self.laws_path, self.coverage)
     }

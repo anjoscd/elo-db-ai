@@ -110,11 +110,17 @@ elo gain --since 7d
 
 `elo bad <id>` records negative feedback. `elo supersede <old> <new>` links a decision or note to its replacement; `elo recall <query> --history` includes inactive items. `elo forget <id>` archives an item and retains its record.
 
-`elo add` saves first and then warns about up to three active items with a similar title and body (or an identical body), so a duplicate can be superseded or forgotten; nothing is changed for you. `elo recall` and `elo map query --contains` understand identifiers: `paymentRetry`, `payment_retry` and `PaymentRetry` find one another.
+`elo forget <id>` refuses only when a direct predecessor is not archived, and suggests `elo forget --chain <id>`. Use `--chain` to archive the selected item and all transitive predecessors in one transaction, including predecessors reached through archived items. Cycles terminate safely; successors are unchanged. Each newly archived id is printed on its own line, followed by a total. An already archived target is accepted with `--chain` (zero changes if the whole chain is archived); a missing target is an error. Rows and replacement links are retained.
+
+`elo add` saves first and then warns about up to three active items with a similar title and body (or an identical body), so a duplicate can be superseded or forgotten; nothing is changed for you. `elo recall` and `elo map query --contains` understand identifiers: `paymentRetry`, `payment_retry` and `PaymentRetry` find one another. `elo recall` lists items holding every word first; when they are fewer than the limit, items holding only some of the words follow, marked `(some words)` (`partial: true` in JSON), so a question in plain language still finds the item. Question and function words such as `what` or `para` never bring a partial hit on their own.
 
 Long non-law bodies reach the agent in layers: the hook sends the title and the opening sentence with the command that opens the rest (`… (full: elo context <scope> --ids <id>)`); laws are never summarized. `[hook] full_max_bytes` in `elo.toml` sets the limit (default 360 bytes; 0 sends every body whole). `elo gain` shows, for a window (default 7 days), the bytes delivered, the bytes saved by pointers and excerpts (opened excerpts saved nothing) and what was used; history it cannot prove is reported as not measured, never estimated.
 
-`[hook] law_titles_on_repeat = true` sends unchanged laws by title on repeated pre-tool deliveries within the session; false always sends full bodies. Compaction/session-start restores full delivery; real prompts silently skip served laws. `[hook] pointer_min_score = 0.7` filters low-scoring pointers (zero keeps the previous policy).
+`[hook] law_titles_on_repeat = true` sends unchanged laws by title on repeated pre-tool deliveries within the session; false always sends full bodies. Compaction/session-start (except retained resumes) restores full delivery; real prompts silently skip served laws. `[hook] pointer_min_score = 0.7` filters low-scoring pointers (zero keeps the previous policy).
+
+`[hook] keep_state_on_resume = true` (default) preserves session delivery state when session-start has `source: "resume"`, case-insensitively. Set it to false for the previous reset behavior. Startup, clear, compact, missing and unknown sources still reset state; the compaction event behaves as before. Work blocks and handoffs still run on session-start.
+
+`elo gain` includes the number of pre-tool laws delivered by title and their saved bytes as a separate component of total savings. JSON exposes `law_title_items` and `law_title_saved_bytes`; `--since` filters these records too. Savings compare the rendered full and title lines in bytes and can be negative for very short bodies. Schema 8 adds this history (titles delivered earlier were not recorded, so a store still at schema 7 reports zero); recording errors never block the hook.
 
 Real prompt ranking accepts `[ranking] use_bonus = 0.05`, `unused_penalty = 0.05`, and `recent_bonus = 0.03`; setting all three to zero restores the previous ranking. `elo explain <id>` shows current adjustments; laws, eligibility, abstention and benchmarks are unchanged.
 
@@ -259,3 +265,41 @@ For selector changes, compare benchmark output and explain the effect. Contribut
 - **Not allowed without a license from the author:** offering ELO itself, or a product or service that **competes** with it (for example selling it, or hosting it as a paid service). For a commercial license, contact the author through [GitHub issues](https://github.com/anjoscd/elo-db-ai/issues).
 - **Becomes Apache 2.0:** each version turns into Apache License 2.0 two years after its release.
 - **Credit is required:** forks and changed copies must keep the [LICENSE](../LICENSE) and [NOTICE](../NOTICE) files, credit **ELO-DB-AI by anjoscd** (https://github.com/anjoscd/elo-db-ai) and state which files were changed.
+
+## LongMemEval retrieval benchmark
+
+Download `longmemeval_s_cleaned.json` and `longmemeval_oracle.json` from
+https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned separately, and keep
+them outside the repository. Once downloaded, evaluation requires no network:
+
+```sh
+cargo build --release --offline
+/path/to/elo bench --longmemeval /data/longmemeval_s_cleaned.json --json /tmp/lme-s.json
+/path/to/elo bench --longmemeval /data/longmemeval_oracle.json --k 5 10 --limit 20
+```
+
+Run from a temporary directory. This mode never discovers a workspace store:
+each question gets a temporary database, removed after evaluation. Each haystack
+session becomes one global note, with a neutral date title and all turns in order
+as `role: content`. Evidence annotations and answers are not indexed. Session dates
+set note timestamps; the question date sets the recall clock. Importance remains
+at its default. Ranking uses the same engine as `elo recall`: every-word matches first, then
+items holding some of the words. Inserts are batched in one transaction per question.
+Reference run (LongMemEval_S, 470 questions, about 70 s in release): recall_any@5
+0.970, recall_all@5 0.855, ndcg@5 0.894; recall_any@10 0.983.
+
+Questions ending in `_abs` are excluded before `--limit` (which counts eligible
+questions). Default cutoffs are 5 and 10; `--k` accepts positive integers separated
+by spaces or commas. The table and JSON contain question counts, elapsed seconds,
+and macro averages overall and by `question_type`: `recall_any@k` means at least
+one evidence session is retrieved, `recall_all@k` means all are retrieved, and
+`ndcg@k` uses binary relevance with logarithmic rank discount and ideal ordering.
+Repeated session IDs are deduplicated in ranking before applying cutoffs.
+No hits score zero. Invalid or missing evidence sessions are rejected. Progress
+is written to stderr every 50 evaluated questions. Total time includes loading;
+per-type time covers indexing, retrieval and temporary-store cleanup.
+
+This measures **retrieval recall, not answer accuracy**. Published memory-system
+scores often measure answer accuracy with a judge model and are not directly
+comparable. The oracle file has a different candidate pool; report it separately.
+Without `--longmemeval`, the existing benchmark is unchanged.

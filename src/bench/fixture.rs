@@ -74,6 +74,8 @@ pub struct Event {
     pub id: String,
     pub event_type: String,
     pub session_id: String,
+    #[serde(default)]
+    pub source: Option<String>,
     pub family: String,
     pub event_seq: u64,
     pub cwd: String,

@@ -4,6 +4,16 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.15]
+
+### Added
+
+- Release pages now carry the version's CHANGELOG section as their notes; the release job fails when the section is missing.
+- Preserve hook session state on resume by default (`keep_state_on_resume`), and record pre-tool law-title deliveries in schema 8 for `elo gain` counts and byte savings.
+- Fix `elo forget` to allow archived predecessors and add transactional `elo forget --chain <id>` for all transitive predecessors, with cycle protection and retained tombstones.
+- Add offline LongMemEval session retrieval benchmarks (`elo bench --longmemeval`) with isolated temporary stores, per-type metrics and JSON reports.
+- `elo recall` (CLI and MCP) fills results with items holding only some of the query words, after every full match and marked as partial, so plain-language questions find items; on LongMemEval_S session recall_any@5 went from 0.102 to 0.970; question and function words never bring a partial hit on their own.
+
 ## [0.3.14]
 
 ### Added

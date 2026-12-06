@@ -22,6 +22,8 @@ pub struct Cue {
     pub ids: Vec<String>,
     /// Laws sent as a title line: the hook keeps them out of the next window too.
     pub titles: Vec<String>,
+    /// Rendered full and title line byte counts for each title delivery.
+    pub title_bytes: Vec<(String, usize, usize)>,
     pub rendered: String,
 }
 
@@ -140,6 +142,7 @@ pub fn select(
     });
     let mut ids = Vec::new();
     let mut titles = Vec::new();
+    let mut title_bytes = Vec::new();
     let mut content = String::new();
     let mut delivered = 0;
     // The cap counts delivered items: one too big to fit does not take a small one's place.
@@ -149,7 +152,8 @@ pub fn select(
         }
         let title = item.kind == Kind::Law
             && law_full.get(&item.id) == Some(&crate::bench::selector::law_version(item));
-        let body = if title {
+        // The text after the reason prefix: the title line for a repeated law, else the body.
+        let shown = if title {
             crate::bench::selector::law_title(&item.title, &item.scope, &item.id)
         } else {
             escape(&item.body)
@@ -160,7 +164,7 @@ pub fn select(
             inline(&item.scope),
             inline(&via),
             inline(&item.id),
-            body
+            shown
         );
         let candidate = format!("{content}{line}");
         if envelope(nonce, event_id, &candidate).len() > MAX_BYTES {
@@ -169,6 +173,12 @@ pub fn select(
         content = candidate;
         delivered += 1;
         if title {
+            title_bytes.push((
+                item.id.clone(),
+                // The same line with the full escaped body in place of the title text.
+                line.len() - shown.len() + escape(&item.body).len(),
+                line.len(),
+            ));
             titles.push(item.id.clone());
         } else {
             ids.push(item.id.clone());
@@ -181,6 +191,7 @@ pub fn select(
         rendered: envelope(nonce, event_id, &content),
         ids,
         titles,
+        title_bytes,
     })
 }
 

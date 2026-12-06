@@ -154,7 +154,12 @@ enum Command {
     /// Turn an origin=user item into a law (logged in its evidence).
     Promote { id: String },
     /// Archive an item, leaving a tombstone.
-    Forget { id: String },
+    Forget {
+        id: String,
+        /// Also archive all transitive predecessors in one transaction.
+        #[arg(long)]
+        chain: bool,
+    },
     /// Search stored items.
     Recall {
         /// Free text query.
@@ -185,6 +190,15 @@ enum Command {
     },
     /// Run the local benchmark.
     Bench {
+        /// Evaluate session retrieval on a local LongMemEval JSON file.
+        #[arg(long, conflicts_with_all = ["replay", "fixture", "split"])]
+        longmemeval: Option<PathBuf>,
+        /// Retrieval cutoffs (comma or space separated; defaults to 5 and 10).
+        #[arg(long, requires = "longmemeval", num_args = 1.., value_delimiter = ',')]
+        k: Vec<usize>,
+        /// Maximum number of non-abstention questions.
+        #[arg(long, requires = "longmemeval")]
+        limit: Option<usize>,
         #[arg(long)]
         replay: Option<PathBuf>,
         #[arg(long, default_value = "bench/fixture/v0")]
@@ -350,6 +364,8 @@ enum AppError {
     #[error("{0}")]
     Replay(String),
     #[error(transparent)]
+    LongMemEval(#[from] elo_ctx::bench::longmemeval::Error),
+    #[error(transparent)]
     Config(#[from] elo_ctx::config::ConfigError),
     #[error(transparent)]
     Bench(#[from] run::BenchError),
@@ -429,12 +445,18 @@ fn execute(cli: Cli) -> Result<ExitCode, AppError> {
             run_doctor(root)
         }
         Command::Bench {
+            longmemeval,
+            k,
+            limit,
             replay,
             fixture,
             split,
             json,
         } => {
-            let table = if let Some(log) = replay {
+            let table = if let Some(path) = longmemeval {
+                let ks = if k.is_empty() { vec![5, 10] } else { k };
+                elo_ctx::bench::longmemeval::run(&path, &ks, limit, json.as_deref())?
+            } else if let Some(log) = replay {
                 elo_ctx::bench::replay::run(&log).map_err(AppError::Replay)?
             } else {
                 run::run(&fixture, split, json.as_deref())?
@@ -538,12 +560,20 @@ fn execute(cli: Cli) -> Result<ExitCode, AppError> {
             println!("{id} promoted to law");
             Ok(ExitCode::SUCCESS)
         }
-        Command::Forget { id } => {
+        Command::Forget { id, chain } => {
             let resolved = resolve_root()?;
             let root = resolved.as_path();
             let mut store = elo_ctx::store::Store::open(root)?;
-            elo_ctx::write::forget(&mut store, &id)?;
-            println!("{id} archived (tombstone kept)");
+            if chain {
+                let archived = elo_ctx::write::forget_chain(&mut store, &id)?;
+                for archived_id in &archived {
+                    println!("{archived_id}");
+                }
+                println!("{} items archived (tombstones kept)", archived.len());
+            } else {
+                elo_ctx::write::forget(&mut store, &id)?;
+                println!("{id} archived (tombstone kept)");
+            }
             Ok(ExitCode::SUCCESS)
         }
         Command::Recall {

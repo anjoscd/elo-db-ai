@@ -46,6 +46,7 @@ code_signals = ["payment-gateway", "PAYMENT_GATEWAY_URL"]      # strings that re
 [hook]
 full_max_bytes = 360 # 0 disables body summaries
 law_titles_on_repeat = true # false keeps full pre-tool law bodies
+keep_state_on_resume = true # false resets state on resumed sessions too
 pointer_min_score = 0.7 # 0 keeps the previous pointer policy
 
 [ranking]
@@ -133,8 +134,8 @@ Ties break by `(kind priority: law > pitfall > rule > decision > note, updated_a
 - Laws are emitted first, do not count against layer quotas, and are part of `used`.
 - **Hard budget:** `used` MUST NEVER exceed `budget_bytes`. If a store was edited by hand and violates the law budget, ELO emits laws until `budget_bytes − reserve` and then a single overflow line naming the missing law ids. That event is a law-coverage failure, and `elo doctor` fails until the store is fixed.
 - **Benchmark laws and dedup:** a law already served in the session (§5) is not repeated in full. It is emitted as a one-line reminder `[law] L3 (in force)` until the next compaction. For coverage, a law counts as delivered if its body was served in full in the current session and compaction window (EVALUATION §2).
-- **Real law delivery:** real prompts silently skip laws already in session `served` while `law_full` holds their current version (a missing version, as in a session saved by an older release, sends the law in full once); compaction/session-start clears that state and restores full delivery. Pre-tool events emit an unchanged law already delivered in full since the last reset as `[law · <scope> · via file <file>] <id>: <title> (full: elo context <scope> --ids <id>)`. The session `law_full` map records a version hash of scope, title, body and updated_at for every full law delivery, from either prompt or pre-tool. Missing or changed versions send full bodies. Compaction/session-start clears the map. `[hook] law_titles_on_repeat` defaults to true; false always sends full pre-tool law bodies. The pre-tool recent-item suppression (`DEDUP_WINDOW` events) applies to laws as to every item, and a title line also opens that window: the session `law_titled` map records its event_seq, since titles have no `injections` row. Compaction/session-start clears it. Titles are inline-escaped, count toward the existing pre-tool byte/item caps, and never create `injections` rows. Title-only pre-tool output retains the compact envelope without extra prose. Benchmark events retain their legacy policy.
-- **Rule 3 — one pointer per item per session:** an item already pointed in the session is not pointed again until the next compaction or session start. This applies to both in-focus and out-of-focus items.
+- **Real law delivery:** real prompts silently skip laws already in session `served` while `law_full` holds their current version (a missing version, as in a session saved by an older release, sends the law in full once); compaction/session-start (except retained resumes) clears that state and restores full delivery. Pre-tool events emit an unchanged law already delivered in full since the last reset as `[law · <scope> · via file <file>] <id>: <title> (full: elo context <scope> --ids <id>)`. The session `law_full` map records a version hash of scope, title, body and updated_at for every full law delivery, from either prompt or pre-tool. Missing or changed versions send full bodies. Compaction/session-start (except retained resumes) clears the map. `[hook] law_titles_on_repeat` defaults to true; false always sends full pre-tool law bodies. The pre-tool recent-item suppression (`DEDUP_WINDOW` events) applies to laws as to every item, and a title line also opens that window: the session `law_titled` map records its event_seq, since titles have no `injections` row. Compaction/session-start (except retained resumes) clears it. Titles are inline-escaped, count toward the existing pre-tool byte/item caps, and never create `injections` rows. Title-only pre-tool output retains the compact envelope without extra prose. Benchmark events retain their legacy policy.
+- **Rule 3 — one pointer per item per session:** an item already pointed in the session is not pointed again until the next compaction or session start (a session start with `source: "resume"` keeps it while `[hook] keep_state_on_resume` is true). This applies to both in-focus and out-of-focus items.
 - **Rule 4 — hard pointer cap:** the total number of pointers per event is capped at 3 across all categories. The highest-scored candidates are kept; the rest are summarized in a single `+N more → elo context` line.
 
 ### 4.5 Quotas and pointers
@@ -185,6 +186,8 @@ Invariants, enforced in one transaction per write:
 - **Effective status** is computed on read: an `active` item with `now ≥ expires_at` is treated as `expired` by every reader, hooks included. The stored `status` is updated to `expired` only by write paths (`elo add`, imports, `elo maintain`). Hooks never write items. Laws and rules cannot have `expires_at`.
 - A correction MUST name what it corrects (`supersedes`). Otherwise it is stored as a plain note.
 - Default retrieval (hooks, `elo recall`) sees `active` only. `--history` shows everything. `elo forget <id>` leaves a tombstone.
+- Simple forget refuses only if a direct predecessor (`superseded_by = id`) has a status other than `archived`; the refusal suggests `elo forget --chain <id>`. An already archived target remains an error for simple forget.
+- `elo forget --chain <id>` archives the target and every transitive predecessor that is not already archived in one immediate transaction. Traversal includes archived rows and deduplicates ids to terminate cycles. It does not follow successors. Rows and `superseded_by` links remain; changed rows receive the operation timestamp. Expiry sweeping is retained. A missing target is an error; an archived target still allows its predecessors to be archived. Output lists newly archived ids, one per line in id order, then a total (zero when all are already archived).
 
 ### 6.1.1 Stale code diagnostics
 
@@ -198,7 +201,7 @@ Names of functions or types are not judged, quoted or not: the map keeps no stru
 
 `elo recall` searches title/body and derived identifier parts with FTS5 unicode61. Lowercase-to-uppercase, acronym-to-word and letter/digit boundaries split identifiers: `parseUserId` → `parse user id`, `HTTPServer` → `http server`, `userID2` → `user id 2`. Underscores and hyphens remain separators. Unicode NFC normalization preserves composed/decomposed accents; FTS5 keeps its accent-insensitive matching. Only split identifiers contribute to `parts`, so ordinary prose is not indexed twice.
 
-Each query word matches its original spelling OR all its identifier parts. Query words remain ANDed, safely quoted, with the existing prefix matching for words of four or more characters. Thus `parseUserId` also finds `parse user id`. BM25 weights title/body/parts as 2.0/1.0/0.5, favoring literal text over derived parts; recency and importance still contribute to the final score.
+Each query word matches its original spelling OR all its identifier parts. Query words are safely quoted, with the existing prefix matching for words of four or more characters. Items holding every query word (words ANDed) are ranked first, exactly as before. When they do not fill the limit, items holding at least one of the words (words ORed) fill the remaining places, ranked among themselves by the same score, and carry `partial: true` in JSON and `(some words)` at the end of the text line. A one-word query never has partial hits. Question and function words (English and Portuguese: `what`, `did`, `about`, `que`, `para`…, compared without accents) and the pieces English contractions split into (`what's` → `what`, `s`) are left out of the partial expression only, so prefix matching cannot turn `what` into a partial hit on `whatsapp`; a query made only of them has no partial hits. A negated auxiliary (`isn't`, `won't`, `don’t`) is left out whole, so its stem never stands alone and `who won?` still searches `won`. The every-word match keeps every query word, as before. Thus `parseUserId` also finds `parse user id`. BM25 weights title/body/parts as 2.0/1.0/0.5, favoring literal text over derived parts; recency and importance still contribute to the final score.
 
 Store migration v7 atomically recreates `items_fts(title, body, parts)` and its triggers, reindexing all existing items after the normal backup. New stores use the same schema. ELO registers deterministic SQL function `elo_identifier_parts(text)` on every Store connection, including hook and read-only opens. External SQLite clients can read the tables and FTS index without the function. Inserts into `items` and updates of title or body require the function; a row that only changes identity (`rowid`, `_rowid_`, `oid`) is moved in the index by a separate trigger that needs no function (Rust callers can use `store::register_functions`); other metadata updates and deletions do not. Direct writes to the derived FTS table are unsupported. The hook selector uses its existing trigger matching, not FTS, and its selection behavior is unchanged; old stores still require migration outside the hook.
 
@@ -318,3 +321,47 @@ elo good|bad <id>              legacy owner ratings; not the current usage measu
 - **Distribution:** one self-contained binary per platform (macOS arm64/x64, Linux x64/arm64 musl, Windows x64). Optional LSP enrichment uses external language servers and is not part of the binary.
 - **Store versioning:** schema version recorded from v1. Migrations run under an exclusive file lock, inside a transaction, with a backup before upgrading. A binary refuses to open a newer schema.
 - **Paths:** stored normalized (forward slashes, resolved symlinks, case-folded on case-insensitive filesystems). Paths outside the workspace never activate a project.
+
+### Resumed sessions and title savings
+
+Session-start accepts an optional `source`. With `[hook] keep_state_on_resume = true` (default), `resume` (case-insensitive) preserves `served`, `law_full`, `law_titled`, `pointed`, `touched`, and `recent_prompts`. Startup, clear, compact, missing and unknown sources reset state as before. Setting the option to false also resets resumed sessions. The `compaction` event still clears delivery state and retains recent prompts. Work blocks and handoffs are unaffected.
+
+Schema 8 adds `law_titles(session_id TEXT NOT NULL, event_seq INTEGER NOT NULL, item_id TEXT NOT NULL, full_bytes INTEGER NOT NULL, title_bytes INTEGER NOT NULL, at INTEGER NOT NULL)` and an index on `at`, through an additive migration from schema 7. Each pre-tool title records the byte lengths of the full and title lines using the same escaping and trailing newline as delivery; shared envelope overhead is excluded. Recording failure does not prevent hook output. `elo gain` reports `law_title_items` and `law_title_saved_bytes` in JSON and a separate law-title component in text. Savings are the signed sum of `full_bytes - title_bytes`, included in total saved bytes when the other components are measured. `--since` filters title records by `at`. A title longer than the full body contributes negative savings. Titles delivered before schema 8 were not recorded; a store still at schema 7 reports zero for them.
+
+### LongMemEval retrieval benchmark
+
+Download `longmemeval_s_cleaned.json` and `longmemeval_oracle.json` from
+https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned separately, and keep
+them outside the repository. Once downloaded, evaluation requires no network:
+
+```sh
+cargo build --release --offline
+/path/to/elo bench --longmemeval /data/longmemeval_s_cleaned.json --json /tmp/lme-s.json
+/path/to/elo bench --longmemeval /data/longmemeval_oracle.json --k 5 10 --limit 20
+```
+
+Run from a temporary directory. This mode never discovers a workspace store:
+each question gets a temporary database, removed after evaluation. Each haystack
+session becomes one global note, with a neutral date title and all turns in order
+as `role: content`. Evidence annotations and answers are not indexed. Session dates
+set note timestamps; the question date sets the recall clock. Importance remains
+at its default. Ranking uses the same engine as `elo recall`: every-word matches first, then
+items holding some of the words. Inserts are batched in one transaction per question.
+Reference run (LongMemEval_S, 470 questions, about 70 s in release): recall_any@5
+0.970, recall_all@5 0.855, ndcg@5 0.894; recall_any@10 0.983.
+
+Questions ending in `_abs` are excluded before `--limit` (which counts eligible
+questions). Default cutoffs are 5 and 10; `--k` accepts positive integers separated
+by spaces or commas. The table and JSON contain question counts, elapsed seconds,
+and macro averages overall and by `question_type`: `recall_any@k` means at least
+one evidence session is retrieved, `recall_all@k` means all are retrieved, and
+`ndcg@k` uses binary relevance with logarithmic rank discount and ideal ordering.
+Repeated session IDs are deduplicated in ranking before applying cutoffs.
+No hits score zero. Invalid or missing evidence sessions are rejected. Progress
+is written to stderr every 50 evaluated questions. Total time includes loading;
+per-type time covers indexing, retrieval and temporary-store cleanup.
+
+This measures **retrieval recall, not answer accuracy**. Published memory-system
+scores often measure answer accuracy with a judge model and are not directly
+comparable. The oracle file has a different candidate pool; report it separately.
+Without `--longmemeval`, the existing benchmark is unchanged.

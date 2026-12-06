@@ -110,11 +110,17 @@ elo gain --since 7d
 
 `elo bad <id>` registra feedback negativo. `elo supersede <antigo> <novo>` liga uma decisão ou nota à sua substituta; `elo recall <consulta> --history` inclui itens inativos. `elo forget <id>` arquiva o item e preserva seu registro.
 
-O `elo add` salva primeiro e depois avisa até três itens ativos com título e corpo parecidos (ou corpo idêntico), para você substituir ou esquecer o duplicado; nada é mudado sozinho. O `elo recall` e o `elo map query --contains` entendem identificadores: `paymentRetry`, `payment_retry` e `PaymentRetry` acham um ao outro.
+`elo forget <id>` recusa somente quando um antecessor direto não está arquivado e sugere `elo forget --chain <id>`. Use `--chain` para arquivar o item escolhido e todos os antecessores transitivos em uma transação, inclusive os alcançados através de itens arquivados. Ciclos terminam com segurança; os sucessores não mudam. Cada id recém-arquivado aparece em uma linha, seguido do total. Com `--chain`, um alvo já arquivado é aceito (zero alterações se toda a cadeia estiver arquivada); um alvo inexistente gera erro. Os registros e vínculos de substituição são preservados.
+
+O `elo add` salva primeiro e depois avisa até três itens ativos com título e corpo parecidos (ou corpo idêntico), para você substituir ou esquecer o duplicado; nada é mudado sozinho. O `elo recall` e o `elo map query --contains` entendem identificadores: `paymentRetry`, `payment_retry` e `PaymentRetry` acham um ao outro. O `elo recall` lista primeiro os itens que têm todas as palavras; quando eles não chegam ao limite, vêm depois os que têm só algumas, marcados `(some words)` (`partial: true` no JSON), para que uma pergunta em linguagem comum ainda ache o item. Palavras de pergunta e de ligação, como `what` ou `para`, nunca trazem sozinhas um resultado parcial.
 
 Corpos longos que não são lei chegam ao agente em camadas: o gancho manda o título e a frase de abertura com o comando que abre o resto (`… (full: elo context <escopo> --ids <id>)`); leis não recebem esse resumo. `[hook] full_max_bytes` no `elo.toml` define o limite (padrão 360 bytes; 0 manda todo corpo inteiro). O `elo gain` mostra, num período (padrão 7 dias), os bytes entregues, os bytes poupados por ponteiros e resumos (resumo aberto não poupou nada) e o que foi usado; o histórico que ele não consegue provar aparece como não medido, nunca estimado.
 
-`[hook] law_titles_on_repeat = true` envia leis inalteradas pelo título nas repetições do pre-tool na sessão; false sempre envia o corpo inteiro. Compaction/session-start restaura a entrega inteira; pedidos reais pulam leis já servidas em silêncio. `[hook] pointer_min_score = 0.7` filtra ponteiros de nota baixa (zero mantém a política anterior).
+`[hook] law_titles_on_repeat = true` envia leis inalteradas pelo título nas repetições do pre-tool na sessão; false sempre envia o corpo inteiro. Compaction/session-start (exceto retomadas preservadas) restaura a entrega inteira; pedidos reais pulam leis já servidas em silêncio. `[hook] pointer_min_score = 0.7` filtra ponteiros de nota baixa (zero mantém a política anterior).
+
+`[hook] keep_state_on_resume = true` (padrão) preserva o estado de entrega da sessão quando session-start recebe `source: "resume"`, sem diferenciar maiúsculas. Use false para restaurar o comportamento anterior. Startup, clear, compact, fonte ausente e fonte desconhecida continuam limpando o estado; o evento compaction mantém seu comportamento. Blocos de trabalho e passagens continuam sendo processados no session-start.
+
+`elo gain` inclui a quantidade de leis entregues pelo título no pre-tool e os bytes poupados como parcela separada do total. O JSON expõe `law_title_items` e `law_title_saved_bytes`; `--since` também filtra esses registros. A economia compara os bytes das linhas renderizadas inteira e de título, podendo ser negativa para corpos muito curtos. O esquema 8 adiciona esse histórico (títulos entregues antes não foram registrados, então um banco ainda no esquema 7 mostra zero); falhas de gravação nunca bloqueiam a resposta do gancho.
 
 O ranking dos pedidos reais aceita `[ranking] use_bonus = 0.05`, `unused_penalty = 0.05` e `recent_bonus = 0.03`; zerar os três restaura o ranking anterior. `elo explain <id>` mostra os ajustes atuais; leis, elegibilidade, abstenção e benchmarks permanecem iguais.
 
@@ -259,3 +265,40 @@ Para alterações no seletor, compare a saída do benchmark e explique o efeito.
 - **Proibido sem licença do autor:** oferecer o próprio ELO, ou um produto ou serviço que **concorra** com ele (por exemplo vendê-lo ou hospedá-lo como serviço pago). Para uma licença comercial, entre em contato com o autor pelas [issues do GitHub](https://github.com/anjoscd/elo-db-ai/issues).
 - **Vira Apache 2.0:** cada versão passa a ser Apache License 2.0 dois anos depois de lançada.
 - **Crédito obrigatório:** forks e cópias alteradas precisam manter os arquivos [LICENSE](../LICENSE) e [NOTICE](../NOTICE), dar o crédito a **ELO-DB-AI, de anjoscd** (https://github.com/anjoscd/elo-db-ai) e informar quais arquivos foram alterados.
+
+## Medição de busca com LongMemEval
+
+Baixe separadamente `longmemeval_s_cleaned.json` e `longmemeval_oracle.json` de
+https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned e mantenha os arquivos
+fora do repositório. A execução é local e não usa rede:
+
+```sh
+cargo build --release --offline
+/caminho/para/elo bench --longmemeval /dados/longmemeval_s_cleaned.json --json /tmp/lme-s.json
+/caminho/para/elo bench --longmemeval /dados/longmemeval_oracle.json --k 5 10 --limit 20
+```
+
+Execute em uma pasta temporária. Este modo não procura o banco do projeto: cria
+um banco temporário por pergunta e o apaga ao terminar. Cada sessão vira uma nota
+global com título neutro contendo a data e turnos em ordem (`role: content`).
+Respostas e marcações de evidência não são indexadas. As datas das sessões definem
+os timestamps; a data da pergunta define o relógio da busca. O motor é o mesmo de
+`elo recall`: primeiro os itens com todas as palavras, depois os que têm só
+algumas, com importância padrão e inserções em uma transação por pergunta.
+Medição de referência (LongMemEval_S, 470 perguntas, cerca de 70 s em release):
+recall_any@5 0,970, recall_all@5 0,855, ndcg@5 0,894; recall_any@10 0,983.
+
+Perguntas `_abs` são excluídas antes de aplicar `--limit`. Os valores padrão de
+`--k` são 5 e 10; aceita inteiros positivos separados por espaços ou vírgulas.
+Tabela e JSON mostram contagem, tempo e médias por pergunta no total e por tipo:
+`recall_any@k` exige alguma sessão de evidência, `recall_all@k` exige todas e
+`ndcg@k` usa relevância binária e desconto logarítmico por posição. Busca vazia
+recebe zero. IDs de sessão repetidos são deduplicados no ranking antes dos cortes. Evidências ausentes ou inconsistentes causam erro. Há progresso no
+stderr a cada 50 perguntas. O tempo total inclui leitura; por tipo inclui
+indexação, busca e remoção do banco temporário.
+
+É uma medida de **BUSCA (retrieval recall), não acurácia de resposta**. Números
+publicados de sistemas de memória costumam medir acurácia de resposta com um
+modelo juiz e não são diretamente comparáveis. O arquivo oracle tem outro
+conjunto de candidatos e deve ser relatado separadamente. Sem `--longmemeval`,
+o benchmark existente mantém seu comportamento.

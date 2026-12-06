@@ -14,6 +14,27 @@ fn add(store: &Store, id: &str, title: &str, body: &str) {
         .unwrap();
 }
 
+fn full_hits(store: &Store, text: &str) -> Vec<String> {
+    let found = recall(
+        store,
+        &Query {
+            text: text.into(),
+            ..Query::default()
+        },
+        0,
+    )
+    .unwrap();
+    assert!(
+        found.iter().skip_while(|h| !h.partial).all(|h| h.partial),
+        "partial hits must follow every full match"
+    );
+    found
+        .into_iter()
+        .filter(|h| !h.partial)
+        .map(|h| h.id)
+        .collect()
+}
+
 fn hits(store: &Store, text: &str) -> Vec<String> {
     recall(
         store,
@@ -51,7 +72,8 @@ fn recall_matches_identifiers_both_ways_and_prefers_literal_words() {
     assert!(hits(&store, "parseUserId").contains(&"snake".into()));
     add(&store, "decomposed", "açãoÚtil", "");
     assert!(hits(&store, "ação útil").contains(&"decomposed".into()));
-    assert!(hits(&store, "parseUserId missing").is_empty());
+    assert!(full_hits(&store, "parseUserId missing").is_empty());
+    assert!(hits(&store, "parseUserId missing").contains(&"camel".into()));
 }
 
 #[test]
@@ -80,8 +102,8 @@ fn parts_survive_reopening_and_follow_title_body_updates_and_deletion() {
                 [],
             )
             .unwrap();
-        assert!(hits(&store, "parse user").is_empty());
-        assert!(hits(&store, "http server").is_empty());
+        assert!(full_hits(&store, "parse user").is_empty());
+        assert!(full_hits(&store, "http server").is_empty());
         assert_eq!(hits(&store, "user id 2"), ["one"]);
         assert_eq!(hits(&store, "acao util"), ["one"]);
     }

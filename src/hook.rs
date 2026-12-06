@@ -20,6 +20,8 @@ use crate::store::{Store, DATA_DIR};
 #[derive(Debug, Deserialize)]
 struct HookInput {
     session_id: String,
+    #[serde(default)]
+    source: Option<String>,
     cwd: String,
     #[serde(default)]
     prompt: Option<String>,
@@ -558,6 +560,7 @@ fn run(root: &Path, event_name: &str, input: &HookInput) -> Result<Option<String
     let mut ev: Event = serde_json::from_value(serde_json::json!({
         "id": format!("{}:{}", input.session_id, session.seq),
         "event_type": event_name,
+        "source": input.source,
         "session_id": input.session_id,
         "family": "live",
         "event_seq": session.seq,
@@ -571,7 +574,12 @@ fn run(root: &Path, event_name: &str, input: &HookInput) -> Result<Option<String
     if automatic {
         ev.prompt = None;
     }
-    session.state.begin_event(&ev);
+    let keep_state = if event_name == "session-start" {
+        config_for(root, &found)?.hook.keep_state_on_resume
+    } else {
+        true
+    };
+    session.state.begin_event_with_resume(&ev, keep_state);
 
     let mut output = if event_name == "post-tool-use" {
         session.pending_context.take()
@@ -686,6 +694,7 @@ fn run(root: &Path, event_name: &str, input: &HookInput) -> Result<Option<String
                         .law_full
                         .insert(item.id.clone(), crate::bench::selector::law_version(item));
                 }
+                let _ = store.record_law_titles(&input.session_id, seq, &cue.title_bytes);
                 for id in &cue.titles {
                     session.state.law_titled.insert(id.clone(), session.seq);
                 }

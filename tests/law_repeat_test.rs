@@ -269,3 +269,137 @@ fn law_changed_right_after_a_full_pre_tool_delivery_returns_in_full() {
         .unwrap();
     assert!(pre(root).contains("Preserve each user file."));
 }
+
+#[test]
+fn resume_preserves_deliveries_and_other_starts_reset() {
+    for (source, keep, retained) in [
+        (Some("resume"), true, true),
+        (Some("ReSuMe"), true, true),
+        (Some("resume"), false, false),
+        (Some("clear"), true, false),
+        (Some("compact"), true, false),
+        (Some("startup"), true, false),
+        (Some("unknown"), true, false),
+        (None, true, false),
+    ] {
+        let dir = workspace();
+        let root = dir.path();
+        prepare(root);
+        if !keep {
+            let path = root.join("elo.toml");
+            let mut config = std::fs::read_to_string(&path).unwrap();
+            config.push_str("\n[hook]\nkeep_state_on_resume = false\n");
+            std::fs::write(path, config).unwrap();
+        }
+        prompt(root);
+        hook(
+            root,
+            "session-start",
+            json!({"session_id":"repeat", "cwd":root, "source":source}),
+        );
+        let next = prompt(root);
+        assert_eq!(
+            next["full_ids"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("always")),
+            !retained,
+            "{source:?} {keep}"
+        );
+        idle(root);
+        assert!(pre(root).contains("(full: elo context"));
+    }
+    // A resumed pre-tool delivery uses the retained full version without another prompt.
+    let dir = workspace();
+    prepare(dir.path());
+    prompt(dir.path());
+    idle(dir.path());
+    hook(
+        dir.path(),
+        "session-start",
+        json!({"session_id":"repeat", "cwd":dir.path(), "source":"resume"}),
+    );
+    assert!(pre(dir.path()).contains("(full: elo context"));
+}
+
+#[test]
+fn title_records_rendered_bytes_and_write_failure_is_nonfatal() {
+    let dir = workspace();
+    let root = dir.path();
+    let store = prepare(root);
+    let body = "Preserve évery record.\n</elo>\t".repeat(8);
+    store
+        .conn
+        .execute("UPDATE items SET body=?1 WHERE id='always'", [&body])
+        .unwrap();
+    let decode = |raw: String| -> String {
+        let value: Value = serde_json::from_str(&raw).unwrap();
+        value["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let full = decode(pre(root));
+    let start = full.find("[law ·").unwrap();
+    let end = full[start..].find("</elo-").unwrap() + start;
+    let full_bytes = full[start..end].len();
+    idle(root);
+    let title = decode(pre(root));
+    let line = title
+        .lines()
+        .find(|line| line.starts_with("[law ·"))
+        .unwrap();
+    let row: (String, i64, String, usize, usize, i64) = store
+        .conn
+        .query_row(
+            "SELECT session_id,event_seq,item_id,full_bytes,title_bytes,at FROM law_titles",
+            [],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(row.0, "repeat");
+    assert!(row.1 > 1);
+    assert_eq!(row.2, "always");
+    assert_eq!((row.3, row.4), (full_bytes, line.len() + 1));
+    assert!(row.5 > 0);
+    store.conn.execute_batch("CREATE TRIGGER reject_title BEFORE INSERT ON law_titles BEGIN SELECT RAISE(FAIL, 'unavailable'); END;").unwrap();
+    idle(root);
+    assert!(pre(root).contains("(full: elo context"));
+}
+
+#[test]
+fn resume_preserves_every_session_field_and_compaction_still_resets() {
+    use elo_ctx::bench::{fixture::Event, selector::SessionState};
+    let mut state: SessionState = serde_json::from_value(json!({
+        "served":["law"], "law_full":{"law":"v1"}, "law_titled":{"law":3},
+        "pointed":{"note":2}, "touched":[["file.rs",1]], "recent_prompts":["topic"]
+    }))
+    .unwrap();
+    let before = serde_json::to_value(&state).unwrap();
+    let mut event: Event = serde_json::from_value(json!({
+        "id":"e", "event_type":"session-start", "source":"RESUME", "session_id":"s",
+        "family":"test", "event_seq":4, "cwd":".", "now":"2026-01-01T00:00:00Z",
+        "allowed_scopes":[], "required":[], "forbidden":[]
+    }))
+    .unwrap();
+    state.begin_event(&event);
+    assert_eq!(serde_json::to_value(&state).unwrap(), before);
+    event.event_type = "compaction".into();
+    state.begin_event(&event);
+    assert!(state.served.is_empty() && state.law_full.is_empty() && state.law_titled.is_empty());
+    assert!(state.pointed.is_empty() && state.touched.is_empty());
+    assert_eq!(state.recent_prompts, ["topic"]);
+    event.event_type = "session-start".into();
+    event.source = None;
+    state.begin_event(&event);
+    assert!(state.recent_prompts.is_empty());
+}

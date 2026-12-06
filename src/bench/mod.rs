@@ -11,3 +11,5 @@ pub mod selector;
 mod unicode;
 
 pub mod replay;
+
+pub mod longmemeval;

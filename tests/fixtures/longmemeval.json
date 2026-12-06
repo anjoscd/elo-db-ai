@@ -1,0 +1,124 @@
+[
+  {
+    "question_id": "one",
+    "question_type": "single",
+    "question": "cobalt",
+    "question_date": "2024/01/03 (Wed) 12:00",
+    "answer": "unused secret",
+    "answer_session_ids": [
+      "a"
+    ],
+    "haystack_session_ids": [
+      "a",
+      "b",
+      "c"
+    ],
+    "haystack_dates": [
+      "2024/01/01 (Mon) 12:00",
+      "2024/01/01 (Mon) 12:00",
+      "2024/01/01 (Mon) 12:00"
+    ],
+    "haystack_sessions": [
+      [
+        {
+          "role": "user",
+          "content": "cobalt",
+          "has_answer": true
+        }
+      ],
+      [
+        {
+          "role": "assistant",
+          "content": "cobalt"
+        }
+      ],
+      [
+        {
+          "role": "user",
+          "content": "unrelated"
+        }
+      ]
+    ]
+  },
+  {
+    "question_id": "skip_abs",
+    "question_type": "single",
+    "question": "cobalt",
+    "question_date": "2024/01/03 (Wed) 12:00",
+    "answer": "unused secret",
+    "answer_session_ids": [],
+    "haystack_session_ids": [
+      "a",
+      "b",
+      "c"
+    ],
+    "haystack_dates": [
+      "2024/01/01 (Mon) 12:00",
+      "2024/01/01 (Mon) 12:00",
+      "2024/01/01 (Mon) 12:00"
+    ],
+    "haystack_sessions": [
+      [
+        {
+          "role": "user",
+          "content": "cobalt",
+          "has_answer": true
+        }
+      ],
+      [
+        {
+          "role": "assistant",
+          "content": "cobalt"
+        }
+      ],
+      [
+        {
+          "role": "user",
+          "content": "unrelated"
+        }
+      ]
+    ]
+  },
+  {
+    "question_id": "two",
+    "question_type": "multi",
+    "question": "cobalt",
+    "question_date": "2024/01/03 (Wed) 12:00",
+    "answer": "unused secret",
+    "answer_session_ids": [
+      "a",
+      "b"
+    ],
+    "haystack_session_ids": [
+      "a",
+      "b",
+      "c"
+    ],
+    "haystack_dates": [
+      "2024/01/01 (Mon) 12:00",
+      "2024/01/01 (Mon) 12:00",
+      "2024/01/01 (Mon) 12:00"
+    ],
+    "haystack_sessions": [
+      [
+        {
+          "role": "user",
+          "content": "cobalt",
+          "has_answer": true
+        }
+      ],
+      [
+        {
+          "role": "assistant",
+          "content": "cobalt"
+        }
+      ],
+      [
+        {
+          "role": "user",
+          "content": "unrelated"
+        }
+      ]
+    ]
+  }
+]

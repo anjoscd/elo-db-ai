@@ -51,7 +51,7 @@ fn synthetic_counts_and_since() {
         Some(2 * "Check the schema.".len() as u64)
     );
     assert_eq!(g.summarized_saved_bytes, Some(0));
-    assert_eq!(g.saved_bytes, Some(2 * "Check the schema.".len() as u64));
+    assert_eq!(g.saved_bytes, Some(2 * "Check the schema.".len() as i64));
     assert!(g.text().lines().count() <= 15);
     let v: Value =
         serde_json::from_str(&ok(dir.path(), &["gain", "--since", "200", "--json"])).unwrap();
@@ -98,7 +98,7 @@ fn unknown_history_is_not_a_saving() {
     .unwrap();
     let g = store.gain(0, &data).unwrap();
     assert_eq!(g.summarized_saved_bytes, Some(0));
-    assert_eq!(g.saved_bytes, Some("Check the schema.".len() as u64));
+    assert_eq!(g.saved_bytes, Some("Check the schema.".len() as i64));
     let marker = "… (full: elo context global)";
     store
         .conn
@@ -649,4 +649,35 @@ fn a_marked_line_that_is_not_the_excerpt_does_not_hide_the_real_one() {
     let record = serde_json::json!({"session_id":"s","event_seq":1,"rendered":rendered,"full_ids":["keyword"]});
     std::fs::write(data.join("shadow/log.jsonl"), format!("{record}\n")).unwrap();
     assert_eq!(store.gain(0, &data).unwrap().summarized_items, 1);
+}
+
+#[test]
+fn title_savings_text_json_and_since() {
+    let dir = workspace();
+    let store = Store::open(dir.path()).unwrap();
+    store.conn.execute_batch("INSERT INTO law_titles VALUES ('s',1,'a',200,50,100),('s',2,'b',300,80,200),('s',3,'c',10,20,200);").unwrap();
+    std::fs::create_dir_all(dir.path().join(".elo/shadow")).unwrap();
+    std::fs::write(dir.path().join(".elo/shadow/log.jsonl"), "").unwrap();
+    let g = store.gain(0, &dir.path().join(".elo")).unwrap();
+    assert_eq!(g.law_title_items, 3);
+    assert_eq!(g.law_title_saved_bytes, 360);
+    assert_eq!(g.saved_bytes, Some(360));
+    let text = ok(dir.path(), &["gain", "--since", "200"]);
+    assert!(text.contains("Saved bytes: 210"), "{text}");
+    assert!(
+        text.contains("law titles: 210 bytes in 2 deliveries"),
+        "{text}"
+    );
+    let v: Value =
+        serde_json::from_str(&ok(dir.path(), &["gain", "--since", "200", "--json"])).unwrap();
+    assert_eq!(v["law_title_items"], 2);
+    assert_eq!(v["law_title_saved_bytes"], 210);
+    assert_eq!(v["saved_bytes"], 210);
+    assert_eq!(
+        store
+            .gain(201, &dir.path().join(".elo"))
+            .unwrap()
+            .law_title_items,
+        0
+    );
 }

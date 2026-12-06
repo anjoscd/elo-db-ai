@@ -11,8 +11,8 @@ fn v4_store() -> TempDir {
 }
 
 #[test]
-fn schema_is_version_7() {
-    assert_eq!(SCHEMA_VERSION, 7);
+fn schema_is_version_8() {
+    assert_eq!(SCHEMA_VERSION, 8);
 }
 
 #[test]

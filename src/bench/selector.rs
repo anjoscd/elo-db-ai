@@ -28,16 +28,25 @@ pub struct SessionState {
 
 impl SessionState {
     pub fn begin_event(&mut self, ev: &Event) {
-        if matches!(ev.event_type.as_str(), "compaction" | "session-start") {
+        self.begin_event_with_resume(ev, true);
+    }
+
+    pub fn begin_event_with_resume(&mut self, ev: &Event, keep_state_on_resume: bool) {
+        let resume = keep_state_on_resume
+            && ev
+                .source
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("resume"));
+        if ev.event_type == "compaction" || (ev.event_type == "session-start" && !resume) {
             self.served.clear();
             self.law_full.clear();
             self.law_titled.clear();
             self.pointed.clear();
             self.touched.clear();
-            // The topic survives a compaction; only a new session forgets it.
-            if ev.event_type == "session-start" {
-                self.recent_prompts.clear();
-            }
+        }
+        // The topic survives a compaction and a resume; only a new session forgets it.
+        if ev.event_type == "session-start" && !resume {
+            self.recent_prompts.clear();
         }
         for path in ev.tool_paths.iter().flatten() {
             self.touched.retain(|(p, _)| p != path);

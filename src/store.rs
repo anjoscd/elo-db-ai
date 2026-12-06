@@ -13,7 +13,7 @@ pub const DATA_DIR: &str = ".elo";
 pub const DB_FILE: &str = "elo.db";
 
 /// Schema version written by this build.
-pub const SCHEMA_VERSION: i64 = 7;
+pub const SCHEMA_VERSION: i64 = 8;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -97,6 +97,12 @@ CREATE TRIGGER IF NOT EXISTS items_after_update AFTER UPDATE ON items BEGIN
     INSERT INTO items_fts(rowid, title, body) VALUES (new.rowid, new.title, new.body);
 END;
 "#;
+
+/// Version 8: rendered law title delivery history.
+const V8_SQL: &str = "CREATE TABLE IF NOT EXISTS law_titles (
+    session_id TEXT NOT NULL, event_seq INTEGER NOT NULL, item_id TEXT NOT NULL,
+    full_bytes INTEGER NOT NULL, title_bytes INTEGER NOT NULL, at INTEGER NOT NULL
+); CREATE INDEX IF NOT EXISTS law_titles_at ON law_titles(at);";
 
 /// Version 7: derived identifier parts, rebuilt atomically for existing items.
 const V7_SQL: &str = r#"
@@ -364,6 +370,47 @@ impl Store {
         Ok(store)
     }
 
+    /// Records title savings independently of full injection evidence.
+    pub fn record_law_title(
+        &self,
+        session: &str,
+        seq: i64,
+        id: &str,
+        full_bytes: usize,
+        title_bytes: usize,
+    ) -> Result<(), StoreError> {
+        self.record_law_titles(session, seq, &[(id.to_string(), full_bytes, title_bytes)])
+    }
+
+    /// Records every title of one event in a single transaction, with one timestamp.
+    pub fn record_law_titles(
+        &self,
+        session: &str,
+        seq: i64,
+        titles: &[(String, usize, usize)],
+    ) -> Result<(), StoreError> {
+        if titles.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let now = now_seconds();
+        for (id, full_bytes, title_bytes) in titles {
+            tx.execute(
+                "INSERT INTO law_titles VALUES (?1,?2,?3,?4,?5,?6)",
+                rusqlite::params![
+                    session,
+                    seq,
+                    id,
+                    i64::try_from(*full_bytes).unwrap_or(i64::MAX),
+                    i64::try_from(*title_bytes).unwrap_or(i64::MAX),
+                    now
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Path of the database file.
     pub fn path(&self) -> &Path {
         &self.path
@@ -408,6 +455,8 @@ impl Store {
             return Err(StoreError::InvalidSchemaValue(version.to_string()));
         }
         for (kind, name) in [
+            ("table", "law_titles"),
+            ("index", "law_titles_at"),
             ("table", "meta"),
             ("table", "items"),
             ("table", "items_fts"),
@@ -553,6 +602,7 @@ fn initialize(conn: &mut Connection) -> Result<(), StoreError> {
     transaction.execute_batch(V5_SQL)?;
     transaction.execute_batch(V6_SQL)?;
     transaction.execute_batch(V7_SQL)?;
+    transaction.execute_batch(V8_SQL)?;
     write_version(&transaction)?;
     transaction.commit()?;
     ensure_optional_indexes(conn);
@@ -583,6 +633,9 @@ fn migrate(conn: &mut Connection, from: i64) -> Result<(), StoreError> {
     }
     if from < 7 {
         transaction.execute_batch(V7_SQL)?;
+    }
+    if from < 8 {
+        transaction.execute_batch(V8_SQL)?;
     }
     write_version(&transaction)?;
     transaction.commit()?;

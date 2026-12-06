@@ -462,7 +462,7 @@ pub fn promote_at(store: &mut Store, id: &str, now: i64) -> Result<(), WriteErro
 }
 
 /// `elo forget <id>`: leaves a tombstone (`status = archived`); the row stays. An item that
-/// is the successor of another cannot be archived, or the replaced item would stay hidden.
+/// has a non-archived direct predecessor cannot be archived, or that item would stay hidden.
 pub fn forget(store: &mut Store, id: &str) -> Result<(), WriteError> {
     forget_at(store, id, now_seconds())
 }
@@ -482,14 +482,14 @@ pub fn forget_at(store: &mut Store, id: &str, now: i64) -> Result<(), WriteError
     }
     let replaced: Option<String> = tx
         .query_row(
-            "SELECT id FROM items WHERE superseded_by = ?1 LIMIT 1",
+            "SELECT id FROM items WHERE superseded_by = ?1 AND status != 'archived' LIMIT 1",
             [id],
             |r| r.get(0),
         )
         .optional()?;
     if let Some(replaced) = replaced {
         return refuse(format!(
-            "{id} is the successor of {replaced}; archiving it would leave that item hidden"
+            "{id} is the successor of {replaced}; archiving it would leave that item hidden; use `elo forget --chain {id}` to archive the whole chain"
         ));
     }
     tx.execute(
@@ -498,6 +498,48 @@ pub fn forget_at(store: &mut Store, id: &str, now: i64) -> Result<(), WriteError
     )?;
     tx.commit()?;
     Ok(())
+}
+
+/// Archive an item and all transitive predecessors, retaining rows and replacement links.
+pub fn forget_chain(store: &mut Store, id: &str) -> Result<Vec<String>, WriteError> {
+    forget_chain_at(store, id, now_seconds())
+}
+
+pub fn forget_chain_at(store: &mut Store, id: &str, now: i64) -> Result<Vec<String>, WriteError> {
+    let tx = store
+        .conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    sweep_expired(&tx, now)?;
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM items WHERE id = ?1)",
+        [id],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        return Err(WriteError::NotFound(id.into()));
+    }
+    let ids = {
+        // UNION deduplicates visited ids, including cycles; archived rows remain traversable.
+        let mut statement = tx.prepare(
+            "WITH RECURSIVE predecessors(id) AS (
+                SELECT id FROM items WHERE id = ?1
+                UNION
+                SELECT i.id FROM items i JOIN predecessors p ON i.superseded_by = p.id
+             )
+             SELECT i.id FROM items i JOIN predecessors p ON i.id = p.id
+             WHERE i.status != 'archived' ORDER BY i.id",
+        )?;
+        let rows = statement.query_map([id], |r| r.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    for archived_id in &ids {
+        tx.execute(
+            "UPDATE items SET status = 'archived', updated_at = ?2 WHERE id = ?1",
+            rusqlite::params![archived_id, now],
+        )?;
+    }
+    tx.commit()?;
+    Ok(ids)
 }
 
 /// A bounded, advisory match returned after a successful add.

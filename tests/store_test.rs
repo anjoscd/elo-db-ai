@@ -294,3 +294,32 @@ fn optional_index_failure_does_not_prevent_opening() {
     drop(reopened);
     Store::open(dir.path()).unwrap();
 }
+
+#[test]
+fn version_seven_migrates_additively_to_eight() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::create(dir.path()).unwrap();
+    store.meta_set("preserved", "yes").unwrap();
+    store
+        .conn
+        .execute_batch(
+            "DROP TABLE law_titles; UPDATE meta SET value='7' WHERE key='schema_version';",
+        )
+        .unwrap();
+    drop(store);
+    let store = Store::open(dir.path()).unwrap();
+    assert_eq!(store.schema_version().unwrap(), 8);
+    store.check_schema().unwrap();
+    assert_eq!(store.meta_get("preserved").unwrap().as_deref(), Some("yes"));
+    store.record_law_title("s", 1, "law", 100, 40).unwrap();
+    assert_eq!(
+        store
+            .conn
+            .query_row("SELECT full_bytes-title_bytes FROM law_titles", [], |r| r
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+        60
+    );
+}

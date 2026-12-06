@@ -120,6 +120,7 @@ impl Default for Ranking {
 pub struct Hook {
     pub full_max_bytes: usize,
     pub law_titles_on_repeat: bool,
+    pub keep_state_on_resume: bool,
     pub pointer_min_score: f64,
 }
 
@@ -128,6 +129,7 @@ impl Default for Hook {
         Self {
             full_max_bytes: 360,
             law_titles_on_repeat: true,
+            keep_state_on_resume: true,
             pointer_min_score: 0.7,
         }
     }
