@@ -1,179 +1,174 @@
 # Changelog
 
-All notable changes to this project are documented in this file.
-
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+What changed in each version, in plain words. Each item says what was wrong before and what happens now. Full details are in [docs/SPEC.md](docs/SPEC.md).
 
 ## [0.3.15]
 
-### Added
+### What's new
 
-- Release pages now carry the version's CHANGELOG section as their notes; the release job fails when the section is missing.
-- Preserve hook session state on resume by default (`keep_state_on_resume`), and record pre-tool law-title deliveries in schema 8 for `elo gain` counts and byte savings.
-- Fix `elo forget` to allow archived predecessors and add transactional `elo forget --chain <id>` for all transitive predecessors, with cycle protection and retained tombstones.
-- Add offline LongMemEval session retrieval benchmarks (`elo bench --longmemeval`) with isolated temporary stores, per-type metrics and JSON reports.
-- `elo recall` (CLI and MCP) fills results with items holding only some of the query words, after every full match and marked as partial, so plain-language questions find items; on LongMemEval_S session recall_any@5 went from 0.102 to 0.970; question and function words never bring a partial hit on their own.
+- **Search understands plain questions.** Before, `elo recall` only found items that had every word of the question, so "what did we decide about forget?" almost never found anything. Now it shows items with every word first, then fills the list with items that have some of the words. Those are marked "(some words)". Small words like "what", "should" or "won't" never bring a result on their own. In the public LongMemEval test, the right session now shows up in the top 5 results 97% of the time. Before, it was 10%.
+- **Resuming a conversation no longer repeats deliveries.** Before, resuming a conversation reset the session, and ELO sent again every full law the conversation already had. Now it remembers what it already delivered. To turn this off, set `keep_state_on_resume = false` in the `[hook]` section.
+- **Savings from law titles are counted.** Since 0.3.14, a repeated law goes out as its title only. `elo gain` now counts those saved bytes too. Counting starts when you install this version.
+- **Forgetting a whole chain.** Before, `elo forget` refused an item whose older version was already archived. Now it accepts it. The new option `--chain` retires the item and every older version at once.
+- **Public benchmark.** `elo bench --longmemeval` runs the public LongMemEval test on your machine, in temporary databases. Your own memory is never touched.
+- **Release pages show what changed.** Each release page now shows this list, taken from this file.
+
+### Before you upgrade
+
+The database moves to schema 8 the first time this version runs. Older versions cannot open it after that, so keep a copy if you may want to go back.
 
 ## [0.3.14]
 
-### Added
+### What's new
 
-- Pre-tool repeats unchanged laws by title after a full session delivery (`[hook] law_titles_on_repeat = true`); resets restore full bodies, real prompts silently skip served laws, and real pointers require `[hook] pointer_min_score` (default 0.7). Benchmarks are unchanged.
-- Real prompt ranking adds configurable usage and recency bonuses and an unused-session penalty, preserving laws, eligibility, abstention and benchmarks; item explain reports the adjustments.
-- `elo maintain` and its MCP catalog report possible law conflicts and old items delivered in five sessions without retained usage evidence; both are read-only, including with `--apply`.
-- `elo map diff` now lists related active memory by path triggers, conservative file citations and exact distinctive symbols in backticks, with reasons, law-first ordering and read-only fallback when memory is unavailable.
+- **Repeated laws go out as a title.** Before, every time the agent touched a file, the laws tied to it were sent again in full, even when the agent had just read them. Now, after a law is delivered in full once in the session, it comes back as a one-line title. After a compaction or a new session it goes out in full again. To keep full bodies, set `law_titles_on_repeat = false` in the `[hook]` section.
+- **Fewer weak pointers.** Before, items with a low score could still show up as pointers. Now a pointer needs a score of at least 0.7. You can change it with `pointer_min_score` in the `[hook]` section.
+- **Ranking learns from use.** Before, an item the agent really used ranked the same as one it always ignored. Now items used recently get a small bonus, and items delivered many times without use lose a little. Laws are never affected. `elo explain` shows the adjustment.
+- **Maintenance finds conflicts and dead items.** `elo maintain` now lists laws that may contradict each other and old items delivered in five sessions without ever being used. It only reports them; it never changes anything.
+- **Code changes show related memory.** `elo map diff` now lists the laws and notes tied to the files and functions you changed, laws first, with the reason for each one.
 
 ## [0.3.13]
 
-### Added
+### What's new
 
-- The prompt hook summarizes long non-law bodies with a UTF-8-safe excerpt and an explicit context command (`[hook] full_max_bytes = 360`, zero disables); packing counts emitted bytes, shadow and explain show the excerpt, and validated opens count as usage while response evidence keeps the complete body.
-- `elo maintain` reports active items that cite a code file gone from both the map and the disk (paths with a folder and an extension the map reads; read-only), also available as `stale_code` in the MCP maintenance catalog. Function names are not judged: the map cannot prove them gone.
-- Identifier-aware recall splits camelCase/PascalCase, acronyms and digits in both indexed text and queries, with lower-weight parts and a v7 FTS rebuild; map `--contains` ignores case, underscores and hyphens while keeping exact names first. Hook trigger selection is unchanged.
-- `elo add` warns on stderr about up to three active similar memories after saving, using one bounded FTS query and maintain’s Jaccard score; MCP `elo_add` adds a `similar` list while preserving its ID text.
-- Add `elo gain [--since <unix|Nd>] [--json]`: counted local deliveries, bytes, pointer savings and usage, with explicit unmeasured history and bytes/4 approximate tokens.
+- **Long items are summarized.** Before, a long note or decision went out in full and filled the context. Now, in real use, bodies longer than 360 bytes go out as their first sentence plus the command to open the rest. Laws always go out in full. You can change the limit with `full_max_bytes` in the `[hook]` section; zero turns it off.
+- **Warnings about code that is gone.** `elo maintain` now lists items that mention a code file that no longer exists, so outdated advice can be fixed.
+- **Search understands code names.** Before, searching for "parse user id" did not find `parseUserId`. Now names written as `parseUserId`, `HTTPServer` or `user_id` are split into their words, both in the items and in the search.
+- **Warning about similar items.** After `elo add`, ELO now shows up to three existing items that look like the new one, so duplicates are caught early.
+- **See what ELO saved you.** `elo gain` shows how many deliveries, bytes and approximate tokens ELO saved, and how many delivered items were actually used. Use `--since` for a period and `--json` for scripts.
+
+### Before you upgrade
+
+The search index is rebuilt once (schema 7) the first time this version runs.
 
 ## [0.3.12]
 
-### Added
+### What's new
 
-- `elo map sync` links Rust calls with rust-analyzer when it is installed (`rustup component add rust-analyzer`). After tree-sitter, it runs `rust-analyzer scip` once per outermost Cargo project, offline (`CARGO_NET_OFFLINE=true`, `RUSTUP_AUTO_INSTALL=0`, and on macOS inside `sandbox-exec` with the network denied; the `--version` probe too), in its own process group with a time limit (the whole group is stopped). It links only calls the map already recorded as unresolved, and only when the line leaves no doubt: rust-analyzer saw as many calls of that name there as the map did, every one with a certain target; nothing else on the line is spelled the same (closure, variable, macro, function used as a value); the target is the only function of that name on its own line; a symbol defined twice (the same path in the library and in a test crate) never links; and both files in the map are the very version rust-analyzer read. Method calls on values (`value.m()`), which tree-sitter never links, are now linked. On this project (88 Rust files): 2,661 of 2,686 calls rust-analyzer knows are linked (from 31.9%), none to a wrong target, in 10 to 20 s. The result is cached per project in the map, keyed by the disk content of its `.rs` files, `Cargo.toml` and `Cargo.lock`, the size and modification time of every other file in it (what `include!` may read; hidden folders included, except those of tools and caches; links followed), its `path` dependencies, Cargo configuration (the project's folders and Cargo's home) and toolchain files, and the build flags: an unchanged project reuses it with no run (0.2 s) for a day at most; any change runs it again, and then tree-sitter resolves the project's Rust files anew first, so no edge from an older run survives. A failed run is retried after an hour. Not tracked: other variables a build script reads and files in tool and cache folders (`.idea`, `.vscode`, `.cache`, `.venv`, ...); after changing those, `elo map sync --scip-fresh` (or `ELO_MAP_SCIP_FRESH=1`) runs rust-analyzer anyway. Without rust-analyzer, links of an earlier run are dropped. The hook stays tree-sitter only, so a file it re-resolves loses these edges until the next `elo map sync`. `ELO_MAP_SCIP=0` turns it off; `ELO_MAP_SCIP_TIMEOUT` sets the limit in seconds (default 300). Without rust-analyzer the sync works as before and says so. Limits: a crate the outer project does not include as a workspace member is not indexed; code generated into `target/` by a build script is not tracked; on Linux the network is cut only through Cargo's and rustup's offline settings; on Windows a timeout stops rust-analyzer but not the processes it started.
+- **Better Rust call links with rust-analyzer.** Before, the code map could not tell which function a Rust method call like `value.m()` pointed to, so only about a third of calls were linked. Now, when rust-analyzer is installed, `elo map sync` asks it and links them: on this project, 2,661 of 2,686 known calls, none to a wrong target, in 10 to 20 seconds. It runs fully offline, with the network blocked, and with a time limit. The result is cached, so an unchanged project reuses it in 0.2 seconds. To install it: `rustup component add rust-analyzer`. To turn it off: set `ELO_MAP_SCIP=0`.
 
 ## [0.3.11]
 
-### Added
+### What's new
 
-- The code map indexes Rust: functions, methods of `impl` and `trait` blocks (declarations included), types, calls, `use` paths and `mod` declarations. Calls are linked only when the language makes the target certain, per cargo target: same-file functions, `use` (named or glob), existing module paths, and methods of a type defined once in the target; parameters and locals shadow functions, and `value.m()` is never linked. A structural change (top-level `mod` declarations, an item added, removed or renamed, a Rust file added or removed) re-resolves the package (the hook skips packages over 300 Rust files and marks them for the next sync; about 390 ms on an 86-file package); an edit to bodies or positions re-resolves the file and its callers (about 200 ms); a renamed package re-resolves on the next sync. Files no `mod` includes get no edges, and `impl` blocks in them are never targets. The map schema moves to v4, so older maps are rebuilt once. Known limits, by design (a call is left unlinked rather than linked wrongly): names bound inside a function or an inline module (`use`, types, nested modules, generics) only hide outer ones, they are not resolved; calls inside inline modules resolve only through `crate::`, `self` and `Self`; `#[path]` modules are not followed; a method of a trait implementation may be linked when another trait in scope supplies a same-named default method; comments inside the generic list of an `impl` are not understood; in a package over 300 Rust files the hook may leave an edge stale until the next `elo map sync`, which finishes it. The post-tool-use hook now refreshes the map for every language the map reads (it listed only JavaScript and TypeScript extensions).
-- `elo map diff [--base REV] [--depth N] [--json]`: the functions, methods and types a git diff touches (changed, added or removed, untracked files included) and who calls them, read from the repository of the current folder; a linked worktree uses its main checkout's map. Entities are told apart by name, kind and container; renames read the base version under the old path; a pure insertion or deletion does not mark its neighbours; paths git must quote and unreadable files are reported. About 1.7 s on a 65-entity diff.
+- **The code map reads Rust.** Before, the map only understood JavaScript and TypeScript. Now it also reads Rust functions, methods, types, calls and modules. A call is linked only when the target is certain; when in doubt it is left unlinked rather than linked wrongly. Editing a file updates the map in about 0.2 seconds.
+- **See what a code change touches.** `elo map diff` lists the functions and types changed in your git diff and who calls them. Use `--base` to compare with another commit.
+- **The map stays fresh for every language.** Before, the hook only refreshed the map after edits to JavaScript and TypeScript files. Now it refreshes it for every language the map reads.
 
 ## [0.3.10]
 
 ### Fixed
 
-- `elo map sync` no longer indexes hidden folders (except `.storybook`, `.vitepress`, `.vuepress`, `.docusaurus`, `.github`) or linked git worktrees (a `.git` file pointing into `.git/worktrees/`; submodules are still indexed), and the hook's one-file update skips them too. A skipped folder named with `--target` is recorded, walked by later full syncs and kept fresh by the hook. On a workspace with dozens of worktree copies the map went from 155,704 files and 14 GB (139,156 stale, 20 s per query) to 6,626 files and 1.2 GB (0.9 s per query, 2 min full sync).
+- **The code map no longer indexes copies of the project.** Before, `elo map sync` also indexed hidden folders and git worktrees, so a workspace with many worktrees grew to 155,704 files and 14 GB, and each query took 20 seconds. Now those are skipped: the same workspace has 6,626 files and 1.2 GB, and a query takes 0.9 seconds. Submodules are still indexed.
 
 ## [0.3.9]
 
-### Added
+### What's new
 
-- Opening a pointer counts as usage. When the agent opens an item it was pointed to in the same session within the previous 20 events (`elo context <scope> --ids <id>` as the shell command itself, or the `elo_context` tool with the new `ids` list), and the tool's output shows the beginning of the item's text, the post-tool-use hook records it once per session and item. Text, comments, arguments of other commands, calls naming more than three ids and calls without output do not count, and an open never undoes an owner `elo bad` in an optional `item_access` table created on first use (the schema version does not change). It is a confirmation for agent-written candidates, so a held-back candidate can be confirmed while it is only a pointer. Real-use pointer lines now end with `--ids <ids>`, so the open is attributable; benchmark output is unchanged. `elo stats` shows `pointers opened N of M`.
-- `elo maintain` reports items whose own text says they replace another one (by the id of an older item, or by quoting its title, id or at least 12 characters of its text, within 120 characters after "substitui", "replaces", "supersedes", "revoga" or "revokes" not denied by "não", "not", "never" or "nunca"; laws and rules with each other, other kinds only with their own kind, in compatible scopes) while the old one is still active, and, separately, items that say they amend another one ("ajusta", "corrige", "amends", "adjusts"). Laws and rules now also get similarity suggestions; for them the suggested command is `elo forget`, since they cannot be superseded. Nothing of this is applied by `--apply`. On the maintainer's store: 7 announced replacements (four laws among them) and 1 amendment.
+- **Opening a pointer counts as use.** Before, when the agent opened an item it was pointed to, ELO did not notice, so the item looked unused. Now, if the agent opens it in the same session soon after, it counts as use. That lets a held-back item prove it is useful. `elo stats` shows how many pointers were opened.
+- **Maintenance finds items that replace others.** `elo maintain` now lists items whose text says they replace an older one while the older one is still active, and items that say they adjust another one. It only reports them; it never changes anything.
 
 ## [0.3.8]
 
-### Added
+### What's new
 
-- Items written by an agent are candidates (`[workspace] candidate_sessions = 3`, `0` disables). A candidate goes in full while on trial. After 3 sessions in full without usage evidence (within `demote_unused_days`), or after an owner `elo bad`, it is only a pointer until it is confirmed in 3 sessions by automatic usage, an agent `used` report or an owner `elo good`; after a `bad`, only what comes later counts (usage from a later second, ratings recorded after it). A candidate held back only for disuse is tried again once its failed trials age out of the window; a contradicted one waits for the confirmations. The query reads usage through the per-item indexes. A touched trigger path still delivers it in full; laws and `--as-user` items are unaffected. `elo explain` shows the candidate state, and `elo stats` counts agent items, confirmed and held back. The hook runs one extra aggregate query per prompt (about 2 ms on a store with 31,000 deliveries).
+- **Items written by an agent are on trial.** Before, anything an agent saved was treated like an item from the owner. Now it starts as a candidate: it goes out in full while on trial, and if it is not used in three sessions, it becomes only a pointer until it proves useful. Items from the owner and laws are not affected. You can change this with `candidate_sessions` in the `[workspace]` section; zero turns it off.
 
 ## [0.3.7]
 
 ### Changed
 
-- A name the user types all the time no longer makes a match specific on its own. The hook now keeps a count of the words in the user's real prompts (folded words and counts only, never prompt text; agent-runtime messages and code are left out) in an optional `prompt_words` table created on first use, so the schema version does not change. The first time, it counts the prompts already in the shadow log. Once at least 500 prompts are counted, a word found in 1.4% of them and in at least 10 ("Apple", "iPhone", "Android" in real use) needs a second keyword to promote a global item; project items are unchanged. A compound keyword is common when every part is. Counting is off while `[shadow] enabled = false`, runs in a write transaction (two hooks at once seed once and never lose a count), and the hook reads only the counts of words that are part of an item keyword. On 720 real prompts since 0.3.6, 9 noisy full deliveries went away and 5 came in, 4 of them relevant.
-- `elo bench --replay` skips agent-runtime messages, as the hook does, and uses the replayed log for the word counts.
+- **Common words no longer trigger items on their own.** Before, a word you type all the time, like the name of your app, matched many global items in every prompt. Now ELO counts which words you use most (only the words and their counts, never your text). A very common word needs a second keyword before it brings a global item. On 720 real prompts, 9 noisy deliveries went away and 5 useful ones came in.
 
 ## [0.3.6]
 
 ### Changed
 
-- Global decisions and rules can now be delivered in full. Their proximity weight capped them at about 0.58, below `full_min_score` (0.6), so they were only ever pointers and the abstention gate closed on almost every prompt outside a project. In real prompts a global item with a specific match now uses the same proximity as another project's item (0.5): two or more distinct keywords from the current prompt, or one single-word keyword that is rare among non-note items (normalized idf of at least 0.65, decisions included) and reads like a name: capitalised mid-sentence at least as often as in lower case across item titles and bodies outside code, or with a digit or hyphen. Function words never count. At most two global items per prompt are promoted this way, chosen by score before any layer is packed; the others keep their plain score. On 289 real prompts that the gate had cut, 28 now get a non-law item in full instead of 0. Hook latency is unchanged: the name check scans only the few rare words present in the prompt.
-- Notes are no longer delivered from the prompt in real use, neither in full nor as pointers (0% measured use); a touched trigger path still delivers them, and `elo recall` and `elo context` still find them. The `+N notes (elo recall ...)` line is gone.
-- Pointers in real use: at most three per prompt, and each item is pointed at most once per session (until a compaction or session start).
-- The hook no longer prints the feedback request line (no reports in four days after 0.3.5). The `elo_feedback` MCP tool is unchanged; `[feedback] ask_every` is accepted but unused.
-- Benchmark mode is unchanged.
+- **Global decisions and rules can be delivered in full again.** Before, they were capped just below the score needed for a full delivery, so outside a project they were only ever pointers. Now, when the prompt clearly names their subject, they go out in full, at most two per prompt. On 289 real prompts that got nothing before, 28 now get a useful item.
+- **Notes are no longer sent with prompts.** Measured use of notes sent with prompts was 0%. They still go out when the agent touches one of their files, and `elo recall` still finds them.
+- **At most three pointers per prompt.** Each item is pointed at most once per session.
+- **No more feedback request line.** No agent answered it in four days, so it was removed.
 
 ## [0.3.5]
 
-### Added
+### What's new
 
-- Optional abstention gate, `[workspace] abstain_below` (default `0.0`, off). In real prompts, when the best non-law candidate triggered by the prompt scores below the threshold, the envelope keeps only laws and items whose trigger path the agent is touching; other full items, pointers and omission notices are dropped. Path-triggered items do not count towards the score, prompts without words (for example image-only) keep their project fallback, and file-triggered delivery before a tool call is unchanged. `elo stats` shows the abstention rate when the gate is on.
+- **ELO can stay silent when nothing fits.** Before, every prompt got something, even when the best match was weak. Now you can set a minimum score with `abstain_below` in the `[workspace]` section. Below it, only laws and items tied to the files being touched are sent. It is off by default. `elo stats` shows how often it stays silent.
 
 ### Changed
 
-- The shadow log uses the same score and threshold as the gate (`abstain_below` when set, otherwise `shadow.abstain_min_score`) and records whether the gate actually abstained, so `elo shadow calibrate` predicts exactly what the gate will do. The previous small-gap heuristic was removed.
-- The feedback request line lists only items delivered in full that are not laws (at most five, most recent first), names the exact tool and states it is a single optional call.
+- **Calibration predicts exactly what the gate does.** `elo shadow calibrate` now uses the same score and threshold as the silence gate.
 
 ## [0.3.4]
 
 ### Changed
 
-- Stricter full delivery for non-law items: a note, decision, rule or pitfall goes in full only with a score of at least `full_min_score` (default 0.6) or when the agent is touching one of its trigger paths; otherwise it is a pointer. Notes and decisions also need two distinct keywords from the current prompt; history or a single generic keyword can only suggest a pointer. Laws are unchanged. In real use this cut full non-law deliveries by about four fifths. On the bundled fixture, required full recall moved from 21.8% to 21.0% and session recall from 87.3% to 83.9% (all splits); reachable recall stays at 100% and precision is unchanged. Raise or lower `full_min_score` to trade recall for noise.
-- Automatic usage now records why each item was delivered (`via`: `prompt` or `path`). Touching a trigger path counts as evidence only for prompt deliveries; for path deliveries the touch caused the delivery itself, so it would be circular. Path deliveries are not counted towards unused demotion. `elo stats` notes this when the period contains path deliveries.
-- The usage meter accepts numbers only as reinforcement of other evidence and counts shorter distinctive terms.
-- `elo doctor` warns about a nested data directory.
-- Store schema 6 (migrated automatically from 5, with a backup; existing deliveries are recorded as `prompt`).
+- **Fewer full deliveries of weak matches.** Before, notes, decisions and rules often went out in full on a single generic word. Now they need a score of at least 0.6, or the agent must be touching one of their files; otherwise they are a pointer. Laws are not affected. In real use this cut full deliveries of those items by about four fifths. You can change it with `full_min_score`.
+- **Use is measured fairly.** Before, an item sent because the agent touched a file counted as used when the agent touched that same file, which proves nothing. Now that does not count.
+- **Doctor warns about a database inside a subfolder.**
+
+### Before you upgrade
+
+The database moves to schema 6 automatically, with a backup.
 
 ## [0.3.3]
 
 ### Fixed
 
-- Resolve database-using CLI commands and hooks from the nearest ancestor with a `.elo/elo.db` file, skipping incomplete `.elo` directories; setup, update, bench, and hook dispatch do not require a CLI root. Only init creates the main store.
-- Preserve existing-store migrations and keep hooks silent when the database is missing.
-- Warn about nested ELO databases that hide workspace laws, up to three directory levels below the root; skip unreadable entries, symlinks, and generated directories.
-- Initialize new stores under the migration lock using the connection that creates the database.
-- Restore both init and explicit-root guidance when MCP cannot find a root.
+- **ELO finds the right database from any subfolder.** Commands and hooks now use the nearest folder above that has a complete `.elo/elo.db`, and skip incomplete `.elo` folders.
+- **Hooks stay silent when the database is missing**, instead of failing.
+- **Warning about nested databases.** `elo doctor` warns when a database inside a subfolder hides the workspace laws.
 
 ## [0.3.2]
 
 ### Changed
 
-- Real prompts demote unused decisions, rules, and notes to pointers after six events with full deliveries within 14 days, configurable through `demote_unused_min` and `demote_unused_days`. Automatic usage or a `used` report prevents demotion; laws are exempt, and the rolling window allows retries. Statistics and explanations show the reasons; benchmarks preserve the previous policy.
-- Recent notes and decisions no longer arrive in full on a single common word: they require a specific word (a digit or eight characters) or two keywords.
-- `elo shadow calibrate` replaces owner ratings with the `agent ignored` proportion among reports tied to items delivered in the same event, showing `n/a` when no reports exist.
-- A file being touched keeps its items in full even when they are demoted for disuse.
-- An optional index keeps the disuse lookup fast (about 34 ms p95 with 22,000 deliveries); it is created on open when missing, and the schema stays at version 5, so older builds keep working on the same store.
+- **Unused items step back.** Before, a decision or note that the agent never used kept going out in full. Now, after six full deliveries in 14 days without use, it becomes a pointer. Laws are never affected, and an item tied to a file being touched still goes out in full.
+- **Recent notes need a specific word.** Before, a recent note could come in on a single common word. Now it needs a specific word or two keywords.
 
 ## [0.3.1]
 
 ### Fixed
 
-- `elo_maintain_propose` and `elo maintain review` now validate paths with the same rule used at delivery: a trailing `*` is a prefix of the whole relative path (`dir/*` matches files in any subfolder), anything else is an exact file. Directory globs were rejected in 0.3.0 even when files existed. `**` and `*` in the middle are refused with a clear message; files must be regular files inside the root (no symlink escape), and the search skips `node_modules`, `.git`, `target` and `dist`.
+- **Folder patterns work in maintenance proposals.** Before, a path like `dir/*` was rejected even when the folder had files. Now it is accepted and matches files in any subfolder. Patterns that cannot work are refused with a clear message.
 
 ## [0.3.0]
 
-### Added
+### What's new
 
-- Shadow abstention telemetry: on each prompt the selector records, without changing what is delivered, whether it would have stayed silent (top score, gap, matched words). Stored locally in `.elo/shadow/selector.jsonl` without prompt text or titles, rotated at 5 MB. `elo stats` shows the would-abstain rate and `elo shadow calibrate` compares score bands with observed usage and owner feedback, so the threshold can be chosen from data before any gate is enabled.
-- Agent self-report, in shadow mode: every `[feedback] ask_every` prompts (default 5, `0` disables) the envelope asks the agent to call the new MCP tool `elo_feedback` with the ids it used or ignored. Only ids actually delivered in the same session within the last 40 events are accepted; reports are stored apart from the owner's `good`/`bad`, cross-checked against objective usage signals (`corroborated` / `contradicted` in `elo stats`) and do not change selection.
-- Agent-proposed maintenance: MCP tools `elo_maintain_catalog` (compact catalog, 30 items per page, prioritising always-on, never-delivered and never-used items) and `elo_maintain_propose` (`set_paths`, `drop_always`, `set_scope`, `merge`). Every operation is validated before it is accepted (globs relative to the root, matching real files, no symlink escape; known scopes; merges only within the same kind and scope and never for laws) and stored as a pending proposal. Nothing is applied until `elo maintain review --apply <ids>` or `--apply-nonlaw`; laws need an explicit id. Proposals are revalidated and applied atomically, and only triggers or scope change, never titles or bodies. An idle-cycle invitation appears at session start after 24 hours and five sessions (`[maintain] auto_invite`).
-- `elo stats` reports pointers per event (p50/p95) and the share of repeated pointers.
+- **Agents can propose maintenance.** Two new tools let the agent list items and propose fixes, like narrowing a trigger or merging duplicates. Nothing is applied until you approve it with `elo maintain review --apply`. Laws need to be approved one by one.
+- **Measure before turning on silence.** ELO now records, without changing anything, when it would have stayed silent. `elo shadow calibrate` shows which threshold would work best.
+- **Agents can report what they used.** The agent can say which items it used or ignored. Reports are kept apart from your own ratings and do not change what is delivered.
 
 ### Changed
 
-- Much less noise per prompt in live mode: a law already delivered in the session is no longer repeated as a reminder (it returns in full after compaction), an item already delivered in full is not pointed again, a pointer is not repeated within 20 events unless the current prompt matches two of its keywords, and at most 8 pointers are sent per event, the rest summarised in one short line. Measured on real use: pointers per prompt went from 13/40 (p50/p95) to 1/4 and the median envelope from 1,096 to 275 bytes. Benchmark mode is unchanged.
-- Store schema 5 (migrated automatically from 4, with a backup).
-- The hook latency test runs in its own test binary.
+- **Much less noise per prompt.** Before, laws were repeated as reminders and pointers piled up. Now a law delivered in the session is not repeated until a compaction, and at most 8 pointers go out per prompt. In real use, pointers per prompt went from 13 to 1 (median), and the median delivery from 1,096 to 275 bytes.
+
+### Before you upgrade
+
+The database moves to schema 5 automatically, with a backup.
 
 ## [0.2.0]
 
-### Added
+### What's new
 
-- `elo update [--check] [--version <VERSION>]` for manual, network-free-by-default self-updates. Uses the system `curl` to download release assets, verifies SHA-256 checksums, and atomically replaces the running binary while keeping the previous one as `<binary>.old`.
-- Prebuilt release binaries for `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`, packaged as `elo-<version>-<target>.tar.gz` with a `SHA256SUMS` file and attested build provenance.
-- Pointer limits, response-based usage signals, conversation subject matching, project-image association, rare-word handling and recent-decision recall in context selection.
-- `ELO_REPLAY_DUMP` support for replay benchmark output.
+- **Self-update.** `elo update` downloads a new version, checks its SHA-256 checksum and replaces the binary, keeping the old one as a backup. `elo update --check` only looks.
+- **Ready-made binaries** for macOS (Apple Silicon and Intel) and Linux (x86_64 and ARM), with checksums and build provenance.
+- **Smarter selection.** Limits on pointers, use measured from the agent's answers, matching by conversation subject and better handling of rare words.
 
 ### Changed
 
-- Renamed CLI flags to English: `--step`, `--keywords`, `--apply`, `--scope`, `--format`, `--project`, `--output`. The old Portuguese names remain hidden aliases. The `elo setup` tool stays a positional argument (`elo setup <TOOL>`).
-- Renamed `windsurf-legado` export format to `windsurf-legacy` with `windsurf-legado` as a hidden alias.
-- Enforced Claude/Codex denials exit with code 2 and explain the decision on stderr; shadow guards remain silent.
+- **Command options are in English** (`--scope`, `--apply`, `--format`…). The old Portuguese names still work.
+- **Blocked tool calls explain why.** An enforced block now exits with code 2 and says the reason.
 
 ## [0.1.0]
 
-### Added
+### What's new
 
-- Local Rust CLI with SQLite storage, workspace initialization, project/worktree discovery and configuration diagnostics.
-- Memory items (`law`, `rule`, `decision`, `note`, `pitfall`) with scopes, keyword/path triggers, search, JSONL import, supersession, expiration and archival.
-- User-origin requirements and size/budget validation for laws.
-- Context selection with scores, byte budgets, layer quotas, session deduplication, pointers and separate limits for notes and decisions.
-- Claude Code hooks for `UserPromptSubmit`, `SessionStart`, `PreToolUse` and `PostToolUse`, with live and shadow modes.
-- Configurable tool guards with shadow logging and enforced `ask`/`deny` decisions, plus file-anchored context before tool calls.
-- Local delivery statistics, manual feedback and automatic usage evidence from tool inputs.
-- Incremental tree-sitter code map for JavaScript/TypeScript, including JSX/TSX, with entities, imports, calls, rendering, callbacks and re-exports.
-- Caller, callee, importer and transitive impact queries with unresolved references and staleness reporting.
-- Project/task board with milestones, dependencies, deferred work, conversation handoffs and session-start summaries.
-- Reusable recipes stored as triggered notes.
-- Maintenance plans and backup-before-apply consolidation, expiration updates and automatic usage cleanup; manual-review suggestions for similar memories and duplicate laws.
-- Labelled context-selection benchmark and read-only local log replay with aggregate reports.
-- English and Brazilian Portuguese documentation with installation, hook configuration and command examples.
+- First version: a local command-line tool, written in Rust, that stores your agent's memory in SQLite on your machine.
+- Five kinds of memory (`law`, `rule`, `decision`, `note`, `pitfall`), with scopes, keywords and file triggers.
+- Hooks that send the right memory with each prompt and before each tool call, within a byte budget.
+- Tool guards that can warn about or block risky commands.
+- A code map for JavaScript and TypeScript: who calls what, and what a change affects.
+- Project board, handoffs between conversations, maintenance, statistics and a benchmark.
+- Documentation in English and Brazilian Portuguese.
