@@ -195,9 +195,543 @@ pub fn select(
     })
 }
 
+/// The keyword that ties an item to a failed command or test instead of a word.
+pub const ON_FAIL: &str = "on:fail";
+
+/// The keyword that makes an item an intention: delivered in full once, then it expires.
+pub const ON_ONCE: &str = "on:once";
+
+/// Keywords that name an event, not a word of the prompt (`on:fail`, `on:once`,
+/// `on:2026-12-10`).
+/// Only the events ELO knows: an older `on:click` keeps matching the prompt as a word.
+pub fn is_event_keyword(keyword: &str) -> bool {
+    known_event_keyword(keyword)
+}
+
+/// The day an `on:YYYY-MM-DD` keyword names.
+pub fn on_date(keyword: &str) -> Option<chrono::NaiveDate> {
+    let rest = keyword.trim().to_lowercase();
+    let rest = rest.strip_prefix("on:")?;
+    chrono::NaiveDate::parse_from_str(rest, "%Y-%m-%d").ok()
+}
+
+/// Whether `keyword` is an event keyword ELO knows (`on:fail`, `on:once`, `on:YYYY-MM-DD`).
+pub fn known_event_keyword(keyword: &str) -> bool {
+    let k = keyword.trim();
+    k.eq_ignore_ascii_case(ON_FAIL) || k.eq_ignore_ascii_case(ON_ONCE) || on_date(k).is_some()
+}
+
+/// Whether the item carries `on:once`.
+pub fn once(item: &Item) -> bool {
+    item.triggers
+        .keywords
+        .iter()
+        .any(|k| k.trim().eq_ignore_ascii_case(ON_ONCE))
+}
+
+/// Whether an `on:YYYY-MM-DD` keyword of the item has come (on `today`, UTC).
+pub fn due(item: &Item, today: chrono::NaiveDate) -> bool {
+    item.triggers
+        .keywords
+        .iter()
+        .filter_map(|k| on_date(k))
+        .any(|day| day <= today)
+}
+
+/// Text that only a failed command or test prints.
+const FAILURE_MARKERS: &[&str] = &[
+    "test result: FAILED",
+    "panicked at",
+    "error[E",
+    "error: could not compile",
+    "npm ERR!",
+    "Traceback (most recent call last)",
+    "AssertionError",
+    "Tests failed",
+    "FAILED (",
+    "BUILD FAILED",
+    "--- FAIL:",
+    "\nFAIL ",
+    "\nFAIL\n",
+    "\nFAIL\t",
+];
+
+/// Programs that build or test; only their output is read for failure markers.
+const RUNNERS: &[&str] = &[
+    "cargo",
+    "unittest",
+    "npm",
+    "pnpm",
+    "yarn",
+    "npx",
+    "bun",
+    "deno",
+    "pytest",
+    "jest",
+    "vitest",
+    "go",
+    "make",
+    "tsc",
+    "gradle",
+    "gradlew",
+    "mvn",
+    "dotnet",
+    "swift",
+    "xcodebuild",
+    "tox",
+    "phpunit",
+    "rspec",
+    "mix",
+    "flutter",
+    "dart",
+];
+
+/// Whether the program a shell command runs (not its arguments) builds or tests:
+/// `cargo test`, `/usr/bin/make`, `FOO=1 npm test`, `python -m pytest`; never `cat cargo`.
+fn runs_a_runner(words: &[String]) -> bool {
+    let mut rest = words.iter().map(String::as_str).peekable();
+    // The wrapper being read, for the options that take a value: `sudo -u builder`,
+    // `env -u VAR`, `nice -n 10` (but `sudo -n` takes none).
+    let mut wrapper: Option<&str> = None;
+    while let Some(&word) = rest.peek() {
+        let base = word.rsplit('/').next().unwrap_or(word);
+        if word.contains('=') && !word.starts_with('=') && !word.starts_with('-') {
+            rest.next();
+        } else if matches!(base, "time" | "env" | "sudo" | "exec" | "nice" | "command") {
+            wrapper = Some(base);
+            rest.next();
+        } else if wrapper.is_some() && word.starts_with('-') {
+            rest.next();
+            // `command -v cargo` only looks the program up.
+            if wrapper == Some("command") && matches!(word, "-v" | "-V") {
+                return false;
+            }
+            // Long options carry their value after `=` or in the next word; a short
+            // cluster takes one when its last letter does (`sudo -Eu builder`).
+            let takes_value = if word.starts_with("--") {
+                matches!(
+                    (wrapper, word),
+                    (
+                        Some("sudo"),
+                        "--user" | "--group" | "--close-from" | "--host" | "--prompt" | "--chdir"
+                    ) | (Some("env"), "--unset" | "--chdir")
+                        | (Some("nice"), "--adjustment")
+                )
+            } else {
+                let last = word.chars().last().unwrap_or('-');
+                word.len() > 1
+                    && match wrapper {
+                        Some("sudo") => matches!(last, 'u' | 'g' | 'C' | 'h' | 'p' | 'D'),
+                        Some("env") => matches!(last, 'u' | 'C'),
+                        Some("nice") => last == 'n',
+                        Some("exec") => last == 'a',
+                        _ => false,
+                    }
+            };
+            if takes_value {
+                rest.next();
+            }
+        } else {
+            break;
+        }
+    }
+    let Some(program) = rest.next() else {
+        return false;
+    };
+    let name = program.rsplit('/').next().unwrap_or(program);
+    // `bash -lc 'cargo test'`: with -c the first operand is the command string.
+    if matches!(name, "sh" | "bash" | "zsh" | "dash") {
+        // Options run until `--` or the first operand (a script, whose own arguments do
+        // not count). -c may sit in a cluster (-lc, -ce); -o/+o/-O/+O take a value in
+        // the same word (`-onoclobber`) or the next one (`-euo pipefail`).
+        let mut has_c = false;
+        while let Some(arg) = rest.next() {
+            if matches!(arg, "--rcfile" | "--init-file") {
+                rest.next();
+            } else if arg == "--" {
+                return has_c
+                    && rest
+                        .next()
+                        .is_some_and(|inner| commands(inner).iter().any(|w| runs_a_runner(w)));
+            } else if arg.starts_with("--") {
+                continue;
+            } else if (arg.starts_with('-') || arg.starts_with('+')) && arg.len() > 1 {
+                let flags = &arg[1..];
+                for (i, f) in flags.char_indices() {
+                    if matches!(f, 'o' | 'O') {
+                        if i + 1 == flags.len() {
+                            rest.next();
+                        }
+                        break;
+                    }
+                    if f == 'c' && arg.starts_with('-') {
+                        has_c = true;
+                    }
+                }
+            } else {
+                return has_c && commands(arg).iter().any(|w| runs_a_runner(w));
+            }
+        }
+        return false;
+    }
+    if name.starts_with("python") {
+        // `python3 -u -m pytest`, `-um pytest`, `-mpytest`: flags may come before -m;
+        // -W and -X take a value; -c (code), `--`, `-` and a script end the options.
+        while let Some(arg) = rest.next() {
+            if arg == "--check-hash-based-pycs" {
+                rest.next();
+                continue;
+            }
+            if arg.starts_with("--") || !arg.starts_with('-') || arg == "-" {
+                return false;
+            }
+            let flags = &arg[1..];
+            for (i, f) in flags.char_indices() {
+                let tail = &flags[i + f.len_utf8()..];
+                match f {
+                    'c' => return false,
+                    'm' if tail.is_empty() => {
+                        return rest.next().is_some_and(|m| RUNNERS.contains(&m));
+                    }
+                    'm' => return RUNNERS.contains(&tail),
+                    'W' | 'X' => {
+                        if tail.is_empty() {
+                            rest.next();
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        return false;
+    }
+    RUNNERS.contains(&name)
+}
+
+/// The simple commands of a shell line, as words: separators and spaces inside quotes
+/// (or after a backslash) do not split, and the quotes go.
+fn commands(line: &str) -> Vec<Vec<String>> {
+    let mut all = Vec::new();
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = line.chars();
+    let end_word = |word: &mut String, words: &mut Vec<String>| {
+        if !word.is_empty() {
+            words.push(std::mem::take(word));
+        }
+    };
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            // Inside double quotes a backslash escapes only $ ` " and itself ("x\"; y");
+            // before anything else it stays ("echo foo\; y" is one command).
+            (Some('"'), '\\') => {
+                if let Some(next) = chars.next() {
+                    if !matches!(next, '"' | '\\' | '$' | '`') {
+                        word.push('\\');
+                    }
+                    word.push(next);
+                }
+            }
+            (Some(_), c) => word.push(c),
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '\\') => {
+                if let Some(next) = chars.next() {
+                    word.push(next);
+                }
+            }
+            (None, ';' | '&' | '|' | '(' | ')' | '\n') => {
+                end_word(&mut word, &mut words);
+                if !words.is_empty() {
+                    all.push(std::mem::take(&mut words));
+                }
+            }
+            (None, c) if c.is_whitespace() => end_word(&mut word, &mut words),
+            (None, c) => word.push(c),
+        }
+    }
+    end_word(&mut word, &mut words);
+    if !words.is_empty() {
+        all.push(words);
+    }
+    all
+}
+
+/// Whether a tool call failed: the agent reported the failure; else the shell's exit code
+/// when the response carries one; else a build or test command (never one that only reads
+/// text, such as `cat` or `rg`) printed what only a failure prints.
+pub fn failed(
+    tool_name: &str,
+    failure_event: bool,
+    response: Option<&serde_json::Value>,
+    command: &str,
+) -> bool {
+    // Only commands: a Read or Edit error is no failed build or test.
+    if !matches!(tool_name, "Bash" | "run_shell_command" | "shell") {
+        return false;
+    }
+    if failure_event {
+        return true;
+    }
+    let code = response.and_then(|r| {
+        ["exit_code", "exitCode", "returncode"]
+            .iter()
+            .find_map(|k| r.get(*k).and_then(serde_json::Value::as_i64))
+    });
+    if let Some(code) = code {
+        return code != 0;
+    }
+    if !commands(command).iter().any(|words| runs_a_runner(words)) {
+        return false;
+    }
+    // The raw text, lines kept: some marks only count at the start of a line ("FAIL src/a").
+    fn walk(value: &serde_json::Value, out: &mut String) {
+        match value {
+            serde_json::Value::String(text) => {
+                out.push('\n');
+                out.push_str(&text.replace("\r\n", "\n"));
+            }
+            serde_json::Value::Array(values) => values.iter().for_each(|v| walk(v, out)),
+            serde_json::Value::Object(map) => map.values().for_each(|v| walk(v, out)),
+            _ => {}
+        }
+    }
+    let mut text = String::new();
+    if let Some(response) = response {
+        walk(response, &mut text);
+    }
+    text.push('\n');
+    // A passing Rust run may print the panic of a test that expected it: then the Rust marks
+    // say nothing, but the marks of other tools (jest, npm, Python...) still count.
+    let rust_ok = text.contains("test result: ok") && !text.contains("test result: FAILED");
+    FAILURE_MARKERS
+        .iter()
+        .filter(|m| !(rust_ok && matches!(**m, "panicked at" | "error[E")))
+        .any(|m| text.contains(m))
+}
+
+/// Items tied to `on:fail` that this session has not received yet, most important first.
+pub fn on_failure(
+    items: &[Item],
+    served: &BTreeSet<String>,
+    event_id: &str,
+    nonce: u64,
+) -> Option<Cue> {
+    let mut found: Vec<&Item> = items
+        .iter()
+        .filter(|item| !served.contains(&item.id))
+        .filter(|item| {
+            item.triggers
+                .keywords
+                .iter()
+                .any(|k| k.trim().eq_ignore_ascii_case(ON_FAIL))
+        })
+        .collect();
+    found.sort_by(|a, b| {
+        kind_rank(a.kind)
+            .cmp(&kind_rank(b.kind))
+            .then_with(|| b.importance.total_cmp(&a.importance))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let mut ids = Vec::new();
+    let mut content = String::new();
+    for item in found {
+        if ids.len() >= MAX_ITEMS {
+            break;
+        }
+        let line = format!(
+            "[{} · {} · on failure] {}: {}\n",
+            kind_name(item.kind),
+            inline(&item.scope),
+            inline(&item.id),
+            escape(&item.body)
+        );
+        let candidate = format!("{content}{line}");
+        if envelope(nonce, event_id, &candidate).len() > MAX_BYTES {
+            continue;
+        }
+        content = candidate;
+        ids.push(item.id.clone());
+    }
+    (!ids.is_empty()).then(|| Cue {
+        rendered: envelope(nonce, event_id, &content),
+        ids,
+        ..Cue::default()
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{ends_with_component, file_like};
+    use super::{ends_with_component, failed, file_like};
+
+    #[test]
+    fn failures_are_told_by_the_event_or_by_what_only_a_failure_prints() {
+        let out = |text: &str| serde_json::json!({ "stdout": text });
+        assert!(failed("Bash", true, None, ""));
+        assert!(!failed("Read", true, None, ""));
+        assert!(failed(
+            "Bash",
+            false,
+            Some(&out("FAILED (failures=1)")),
+            "python3 -m unittest"
+        ));
+        let failing = out("test result: FAILED. 3 passed; 1 failed");
+        assert!(failed("Bash", false, Some(&failing), "cargo test"));
+        let panic = out("thread 'main' panicked at src/lib.rs:3");
+        assert!(failed("Bash", false, Some(&panic), "cd x && cargo run"));
+        let passing = out("test result: ok. 3 passed; 0 failed");
+        assert!(!failed("Bash", false, Some(&passing), "cargo test"));
+        let expected = out("thread 't' panicked at x\ntest result: ok. 3 passed; 0 failed");
+        assert!(!failed("Bash", false, Some(&expected), "cargo test"));
+        assert!(failed(
+            "Bash",
+            false,
+            Some(&out("--- FAIL: TestX")),
+            "go test ./..."
+        ));
+        assert!(!failed(
+            "Bash",
+            false,
+            Some(&out("summary: 0 FAIL here")),
+            "make"
+        ));
+        assert!(failed(
+            "Bash",
+            false,
+            Some(&out("ok\nFAIL src/a.test.js")),
+            "npm test"
+        ));
+        // Reading text that mentions a failure is not a failure.
+        assert!(!failed("Read", false, Some(&failing), ""));
+        assert!(!failed("Bash", false, Some(&failing), "cat notes.md"));
+        assert!(!failed("Bash", false, Some(&failing), "cat cargo"));
+        assert!(!failed(
+            "Bash",
+            false,
+            Some(&failing),
+            "echo 'x; cargo test result: FAILED'"
+        ));
+        assert!(failed(
+            "Bash",
+            false,
+            Some(&failing),
+            "env RUST_LOG=1 cargo test"
+        ));
+        assert!(failed(
+            "Bash",
+            false,
+            Some(&failing),
+            "sudo -u builder cargo test"
+        ));
+        assert!(failed("Bash", false, Some(&failing), "sudo -n cargo test"));
+        assert!(failed(
+            "Bash",
+            false,
+            Some(&failing),
+            "/usr/bin/env npm test"
+        ));
+        assert!(failed(
+            "Bash",
+            false,
+            Some(&failing),
+            "bash -lc 'cargo test'"
+        ));
+        assert!(!failed(
+            "Bash",
+            false,
+            Some(&failing),
+            "bash -lc 'cat cargo'"
+        ));
+        assert!(failed(
+            "Bash",
+            false,
+            Some(&failing),
+            "env -u FOO cargo test"
+        ));
+        assert!(!failed(
+            "Bash",
+            false,
+            Some(&failing),
+            r#"echo "x\"; cargo test result: FAILED""#
+        ));
+        assert!(!failed(
+            "Bash",
+            false,
+            Some(&out("summary: 0 FAIL\titems")),
+            "make"
+        ));
+        let mixed = out("test result: ok. 3 passed\nFAIL src/a.test.js");
+        assert!(failed(
+            "Bash",
+            false,
+            Some(&mixed),
+            "cargo test && npm test"
+        ));
+        assert!(failed("Bash", false, Some(&failing), "/usr/bin/make test"));
+        // Commands that run a build or test, through shells, interpreters and wrappers.
+        for runs in [
+            "python3 -u -m pytest",
+            "python3 -W error -X dev -m pytest",
+            "python3 -mpytest",
+            "python3 -um pytest",
+            "bash -ce 'cargo test'",
+            "bash -o pipefail -c 'cargo test'",
+            "bash -euo pipefail -c 'cargo test'",
+            "bash -c -- 'cargo test'",
+            "bash -c -e 'cargo test'",
+            "bash --rcfile /tmp/rc -ic 'cargo test'",
+            "sh +x -c 'make'",
+            "sudo --user builder cargo test",
+            "sudo -Eu builder cargo test",
+            "sudo -D /app cargo test",
+            "env --unset FOO cargo test",
+        ] {
+            assert!(failed("Bash", false, Some(&failing), runs), "{runs}");
+        }
+        // And those that only look like it.
+        for not_run in [
+            "bash script.sh -c 'cargo test'",
+            "bash -onoclobber script.sh",
+            r#"bash -c "echo foo\; cargo test""#,
+            "python -- -m pytest",
+            "python '-cprint(1)' -m pytest",
+            r#"python3 -c"import sys" -m pytest"#,
+            "command -v cargo",
+        ] {
+            assert!(!failed("Bash", false, Some(&failing), not_run), "{not_run}");
+        }
+        assert!(failed(
+            "Bash",
+            false,
+            Some(&out("ok\r\nFAIL\r\n")),
+            "go test ./..."
+        ));
+        assert!(failed(
+            "Bash",
+            false,
+            Some(&failing),
+            "python3 -m pytest -q"
+        ));
+        assert!(failed(
+            "Bash",
+            false,
+            Some(&failing),
+            "cd x && RUST_LOG=1 cargo test"
+        ));
+        assert!(!failed(
+            "Bash",
+            false,
+            Some(&failing),
+            "rg 'test result: FAILED' src"
+        ));
+        // An exit code decides when the response carries one.
+        let zero = serde_json::json!({ "stdout": "test result: FAILED", "exit_code": 0 });
+        assert!(!failed("Bash", false, Some(&zero), "cargo test"));
+        let one = serde_json::json!({ "stdout": "", "exit_code": 1 });
+        assert!(failed("Bash", false, Some(&one), "ls"));
+    }
 
     #[test]
     fn dotfiles_and_dot_slash_paths() {

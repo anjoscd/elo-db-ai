@@ -124,7 +124,11 @@ Corpos longos que não são lei chegam ao agente em camadas: o gancho manda o t�
 
 O ranking dos pedidos reais aceita `[ranking] use_bonus = 0.05`, `unused_penalty = 0.05` e `recent_bonus = 0.03`; zerar os três restaura o ranking anterior. `elo explain <id>` mostra os ajustes atuais; leis, elegibilidade, abstenção e benchmarks permanecem iguais.
 
-`elo add --triggers` define palavras-chave. Para fornecer gatilhos por caminho ou `always`, importe JSONL. Por exemplo, salve esta linha como `memory.jsonl`:
+`[hook] max_full_laws = 6` (desde a 0.3.17) limita as leis entregues inteiras só por palavra-chave num pedido real; leis marcadas como always ou ligadas a um arquivo tocado nunca ficam de fora. A de casamento mais forte vem primeiro (uma palavra-chave que muitos itens têm pesa menos). As demais saem numa linha, `+N laws held back on <escopo> (id: título, …) → elo context <escopo> --ids …`, e continuam sem entrega, então voltam inteiras num pedido seguinte que as cite. Quando quatro ou mais leis saem inteiras, uma última linha repete os títulos das duas primeiras (`Above all: …`). Leis always ou com importância 0,95 ou mais levam a marca `law · critical`. Zero desliga o limite; os benchmarks mantêm a política anterior.
+
+Desde a 0.3.17, `elo add --paths a,b` define gatilhos por arquivo, e três palavras de evento vão em `--triggers`. `on:fail` entrega o item inteiro quando um comando ou teste falha (o evento de falha do agente, ou saídas como `test result: FAILED`, `panicked at`, `error[E…`), uma vez por sessão. `on:AAAA-MM-DD` entrega a partir desse dia, como se fosse always. `on:once` cria uma intenção: com `--paths`, é entregue inteira na primeira vez que o agente toca o arquivo e depois vence (não vale para leis nem regras). Palavras de evento nunca casam com palavras do pedido; `on:` desconhecido é recusado. No Claude Code, rode `elo setup` de novo para incluir o gancho `PostToolUseFailure`.
+
+`elo add --triggers` define palavras-chave. Para fornecer `always`, importe JSONL. Por exemplo, salve esta linha como `memory.jsonl`:
 
 ```json
 {"id":"rule-auth","kind":"rule","scope":"global","title":"Verificações de autenticação","body":"Valide as permissões antes de alterar dados da conta.","keywords":["autenticação"],"paths":["src/auth/*"]}

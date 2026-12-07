@@ -130,9 +130,13 @@ enum Command {
         title: String,
         #[arg(long)]
         body: String,
-        /// Comma separated keywords that trigger the item.
+        /// Comma separated keywords that trigger the item. Events: on:fail (a failed command
+        /// or test), on:once (delivered once, then it expires), on:YYYY-MM-DD (from that day).
         #[arg(long, value_delimiter = ',')]
         triggers: Vec<String>,
+        /// Comma separated file patterns that trigger the item when the agent touches them.
+        #[arg(long, value_delimiter = ',')]
+        paths: Vec<String>,
         /// Importance in [0, 1].
         #[arg(long, default_value_t = 0.5)]
         importance: f64,
@@ -512,6 +516,7 @@ fn execute(cli: Cli) -> Result<ExitCode, AppError> {
             title,
             body,
             triggers,
+            paths,
             importance,
             supersedes,
             expires,
@@ -520,8 +525,14 @@ fn execute(cli: Cli) -> Result<ExitCode, AppError> {
         } => {
             let resolved = resolve_root()?;
             let root = resolved.as_path();
+            let paths: Vec<String> = paths
+                .into_iter()
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .collect();
             run_add(
                 root,
+                &paths,
                 elo_ctx::write::NewEntry {
                     kind,
                     scope,
@@ -858,10 +869,14 @@ fn parse_expiry(text: &str) -> Result<i64, AppError> {
         .ok_or_else(|| AppError::Usage(format!("--expires {text:?} is not YYYY-MM-DD")))
 }
 
-fn run_add(root: &Path, entry: elo_ctx::write::NewEntry) -> Result<ExitCode, AppError> {
+fn run_add(
+    root: &Path,
+    paths: &[String],
+    entry: elo_ctx::write::NewEntry,
+) -> Result<ExitCode, AppError> {
     let mut store = elo_ctx::store::Store::open(root)?;
     let kind = entry.kind.clone();
-    let id = elo_ctx::write::add(&mut store, &entry)?;
+    let id = elo_ctx::write::add_with_paths(&mut store, &entry, paths)?;
     println!("added {kind} {id}");
     let similar = elo_ctx::write::similar_after_add(&store, &id, &entry);
     if !similar.is_empty() {
@@ -1364,7 +1379,12 @@ fn adapted_hook(
         if event == "pre-tool-use" {
             let guard = elo_ctx::guard::hook(&stdin)
                 .and_then(|g| serde_json::from_str::<serde_json::Value>(&g).ok());
-            let context = elo_ctx::hook::prepare(event, &stdin).ok().flatten();
+            let delivers = live
+                && (matches!(format, Format::Claude | Format::Codex)
+                    || adapt::context(format, event, Some("x")).is_some());
+            let context = elo_ctx::hook::prepare_for(event, &stdin, delivers)
+                .ok()
+                .flatten();
             if !live {
                 return Some(ExitCode::SUCCESS);
             }
@@ -1411,7 +1431,10 @@ fn adapted_hook(
                 }
             }
         }
-        let context = elo_ctx::hook::prepare(event, &stdin).ok().flatten();
+        let delivers = live && adapt::context(format, event, Some("x")).is_some();
+        let context = elo_ctx::hook::prepare_for(event, &stdin, delivers)
+            .ok()
+            .flatten();
         if live {
             if let Some(output) = adapt::context(format, event, context.as_deref()) {
                 println!("{output}");
@@ -1470,7 +1493,9 @@ fn hook_io(
             // Guards (deny/ask) and the file-anchored rules answer in one JSON, only when live;
             // in shadow mode both are only recorded.
             let guard = elo_ctx::guard::hook(&stdin);
-            let context = elo_ctx::hook::prepare(event, &stdin).ok().flatten();
+            let context = elo_ctx::hook::prepare_for(event, &stdin, live)
+                .ok()
+                .flatten();
             if !live || (guard.is_none() && context.is_none()) {
                 return None;
             }
@@ -1485,9 +1510,27 @@ fn hook_io(
             }
             return Some(format!("{answer}\n"));
         }
-        let rendered = elo_ctx::hook::prepare(event, &stdin).ok().flatten()?;
-        if !live || !matches!(event, "user-prompt-submit" | "session-start") || rendered.is_empty()
-        {
+        // Only these events reach the agent from here; the rest are recorded only.
+        let delivers = live
+            && matches!(
+                event,
+                "user-prompt-submit" | "session-start" | "post-tool-use" | "post-tool-use-failure"
+            );
+        let rendered = elo_ctx::hook::prepare_for(event, &stdin, delivers)
+            .ok()
+            .flatten()?;
+        if !live || rendered.is_empty() {
+            return None;
+        }
+        // After a tool, the agent only reads context given as JSON (items tied to a failure).
+        if matches!(event, "post-tool-use" | "post-tool-use-failure") {
+            let name = elo_ctx::adapt::external_event(elo_ctx::adapt::Format::Claude, event);
+            return Some(format!(
+                "{}\n",
+                serde_json::json!({"hookSpecificOutput": {"hookEventName": name, "additionalContext": rendered}})
+            ));
+        }
+        if !matches!(event, "user-prompt-submit" | "session-start") {
             return None;
         }
         Some(format!("{rendered}\n"))

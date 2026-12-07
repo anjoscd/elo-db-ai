@@ -47,6 +47,9 @@ struct Session {
     shown_work_project: Option<String>,
     #[serde(default)]
     pending_context: Option<String>,
+    /// Intentions inside `pending_context`: they expire when it is delivered.
+    #[serde(default)]
+    pending_fulfilled: Vec<String>,
     /// event_seq of the last real prompt: its deliveries are scored against the answer.
     #[serde(default)]
     last_prompt_seq: u64,
@@ -417,11 +420,59 @@ pub fn is_automatic_prompt(prompt: &str) -> bool {
 
 /// Runs one hook event in shadow mode. Returns Ok(()) even when ELO is not set up here.
 pub fn shadow(event_name: &str, stdin: &str) -> Result<(), String> {
-    prepare(event_name, stdin).map(|_| ())
+    prepare_for(event_name, stdin, false).map(|_| ())
 }
 
 /// Returns context only after the complete hook succeeds; errors remain silent.
+/// An intention (`on:once`) delivered in full has done its job: it expires now. Laws and
+/// rules never carry it (`elo add` refuses), and are never touched here.
+fn intentions(items: &[crate::bench::fixture::Item], delivered: &[String]) -> Vec<String> {
+    use crate::bench::fixture::Kind;
+    items
+        .iter()
+        .filter(|i| {
+            delivered.contains(&i.id)
+                && crate::cue::once(i)
+                && !matches!(i.kind, Kind::Law | Kind::Rule)
+        })
+        .map(|i| i.id.clone())
+        .collect()
+}
+
+/// Expires the intentions delivered in full, all or none, once the session is saved.
+fn fulfil_once(root: &Path, ids: &[String]) -> Result<(), String> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let Some(store) = open_for_hook(root)? else {
+        return Ok(());
+    };
+    let now = crate::store::now_seconds();
+    let tx = store
+        .conn
+        .unchecked_transaction()
+        .map_err(|e| e.to_string())?;
+    for id in ids {
+        tx.execute(
+            "UPDATE items SET expires_at = ?1 WHERE id = ?2 AND status = 'active'",
+            rusqlite::params![now, id],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())
+}
+
 pub fn prepare(event_name: &str, stdin: &str) -> Result<Option<String>, String> {
+    prepare_for(event_name, stdin, true)
+}
+
+/// `delivers`: whether the agent will read the context. Only then do intentions (`on:once`)
+/// expire: shadow mode and events whose output is dropped never fulfil them.
+pub fn prepare_for(
+    event_name: &str,
+    stdin: &str,
+    delivers: bool,
+) -> Result<Option<String>, String> {
     let input: HookInput = match serde_json::from_str(stdin) {
         Ok(input) => input,
         Err(e) => {
@@ -447,14 +498,19 @@ pub fn prepare(event_name: &str, stdin: &str) -> Result<Option<String>, String> 
     let Some(root) = find_root(&cwd) else {
         return Ok(None);
     };
-    let result = run(&root, event_name, &input);
+    let result = run(&root, event_name, &input, delivers);
     if let Err(e) = &result {
         log_error(&root, e);
     }
     Ok(result.ok().flatten())
 }
 
-fn run(root: &Path, event_name: &str, input: &HookInput) -> Result<Option<String>, String> {
+fn run(
+    root: &Path,
+    event_name: &str,
+    input: &HookInput,
+    delivers: bool,
+) -> Result<Option<String>, String> {
     let sessions = root.join(DATA_DIR).join("sessions");
     fs::create_dir_all(&sessions).map_err(|e| e.to_string())?;
     let session_file = sessions.join(format!("{}.json", safe_id(&input.session_id)));
@@ -581,11 +637,83 @@ fn run(root: &Path, event_name: &str, input: &HookInput) -> Result<Option<String
     };
     session.state.begin_event_with_resume(&ev, keep_state);
 
+    // Intentions delivered in full by this event: they expire once the session is saved.
+    let mut fulfilled: Vec<String> = Vec::new();
     let mut output = if event_name == "post-tool-use" {
-        session.pending_context.take()
+        // The deferred context and its intentions leave the queue only when the agent reads it.
+        if delivers {
+            fulfilled.append(&mut session.pending_fulfilled);
+            session.pending_context.take()
+        } else {
+            None
+        }
     } else {
         None
     };
+    // A failed command or test brings the items tied to `on:fail`, once per session.
+    if matches!(event_name, "post-tool-use" | "post-tool-use-failure")
+        && crate::cue::failed(
+            &input.tool_name,
+            event_name == "post-tool-use-failure",
+            input.tool_response.as_ref(),
+            input
+                .tool_input
+                .as_ref()
+                .and_then(|t| t.get("command"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(""),
+        )
+    {
+        if let Some(mut store) = open_for_hook(root)? {
+            let mut items = load_items(&store).map_err(|e| e.to_string())?;
+            items.retain(|item| deliverable(item, Utc::now()));
+            // Only global items and those of the project the agent works in.
+            let config = config_for(root, &found)?;
+            let project = crate::bench::elo_selector::primary_project(&config.projects, &ev.cwd);
+            items.retain(|item| {
+                item.scope == "global"
+                    || item
+                        .scope
+                        .strip_prefix("project:")
+                        .is_some_and(|name| project.as_deref() == Some(name))
+            });
+            let seq = i64::try_from(session.seq).unwrap_or(i64::MAX);
+            let nonce = u64::from_le_bytes(
+                crate::store::now_seconds()
+                    .wrapping_mul(0x9e37_79b9)
+                    .wrapping_add(seq)
+                    .to_le_bytes(),
+            );
+            if let Some(cue) = crate::cue::on_failure(&items, &session.state.served, &ev.id, nonce)
+            {
+                let ids: Vec<(&str, Mode)> =
+                    cue.ids.iter().map(|i| (i.as_str(), Mode::Full)).collect();
+                store
+                    .record_injection_via(
+                        &input.session_id,
+                        seq,
+                        cue.rendered.len() as u64,
+                        &ids,
+                        &[],
+                    )
+                    .map_err(|e| e.to_string())?;
+                fulfilled.extend(intentions(&items, &cue.ids));
+                for item in items.iter().filter(|i| cue.ids.contains(&i.id)) {
+                    session.state.served.insert(item.id.clone());
+                    if item.kind == crate::bench::fixture::Kind::Law {
+                        session
+                            .state
+                            .law_full
+                            .insert(item.id.clone(), crate::bench::selector::law_version(item));
+                    }
+                }
+                output = Some(match output {
+                    Some(context) => format!("{context}\n{}", cue.rendered),
+                    None => cue.rendered,
+                });
+            }
+        }
+    }
     if event_name == "session-start"
         || (event_name == "user-prompt-submit" && !input.defer_prompt)
         || (event_name == "post-tool-use" && input.defer_prompt)
@@ -694,6 +822,7 @@ fn run(root: &Path, event_name: &str, input: &HookInput) -> Result<Option<String
                         .law_full
                         .insert(item.id.clone(), crate::bench::selector::law_version(item));
                 }
+                fulfilled.extend(intentions(&items, &cue.ids));
                 let _ = store.record_law_titles(&input.session_id, seq, &cue.title_bytes);
                 for id in &cue.titles {
                     session.state.law_titled.insert(id.clone(), session.seq);
@@ -799,6 +928,7 @@ fn run(root: &Path, event_name: &str, input: &HookInput) -> Result<Option<String
                 selection
                     .pointer_ids
                     .iter()
+                    .chain(&selection.held_laws)
                     .map(|i| (i.as_str(), Mode::Pointer)),
             )
             .collect();
@@ -818,7 +948,7 @@ fn run(root: &Path, event_name: &str, input: &HookInput) -> Result<Option<String
             "at": now, "session_id": input.session_id, "event_seq": session.seq,
             "prompt": input.prompt.as_deref().map(logged_prompt),
             "automatic": automatic, "cwd": ev.cwd, "full_ids": selection.full_ids,
-            "pointer_ids": selection.pointer_ids,
+            "pointer_ids": selection.pointer_ids, "held_laws": selection.held_laws,
             "used_bytes": selection.used_bytes, "rendered": rendered,
         });
         // Lines can exceed PIPE_BUF: appends from parallel sessions go through a lock.
@@ -829,6 +959,7 @@ fn run(root: &Path, event_name: &str, input: &HookInput) -> Result<Option<String
             .open(shadow.join("log.jsonl"))
             .map_err(|e| e.to_string())?;
         writeln!(f, "{record}").map_err(|e| e.to_string())?;
+        fulfilled.extend(intentions(&fx.items, &selection.full_ids));
         session.state.record(&ev, &selection);
         if !rendered.is_empty() {
             output = Some(match output {
@@ -838,10 +969,20 @@ fn run(root: &Path, event_name: &str, input: &HookInput) -> Result<Option<String
         }
     }
     if event_name == "user-prompt-submit" && input.defer_prompt {
+        // A newer deferred context replaces the older one, and so do its intentions: the
+        // replaced ones were never read and stay active.
         session.pending_context = output.take();
+        session.pending_fulfilled = std::mem::take(&mut fulfilled);
     }
     let text = serde_json::to_string(&session).map_err(|e| e.to_string())?;
     atomic_write(&session_file, &text).map_err(|e| e.to_string())?;
+    // Last of all, and only when the agent reads the context. A failure here is logged
+    // and the context still goes: the intention stays active and comes back later.
+    if delivers {
+        if let Err(e) = fulfil_once(root, &fulfilled) {
+            log_error(root, &e);
+        }
+    }
     Ok(output)
 }
 

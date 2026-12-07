@@ -78,6 +78,10 @@ pub struct Selection {
     pub omitted_pointers: usize,
     /// Optional agent self-evaluation request rendered inside the envelope.
     pub feedback_line: Option<String>,
+    /// Real mode: laws matched by keyword past `max_full_laws`, listed in one pointer line.
+    pub held_laws: Vec<String>,
+    /// Real mode: the titles of the first laws again at the end of a long delivery.
+    pub law_reminder: Option<String>,
 }
 
 impl Selection {
@@ -92,6 +96,8 @@ impl Selection {
             omitted_notes: vec![],
             omitted_pointers: 0,
             feedback_line: None,
+            held_laws: vec![],
+            law_reminder: None,
         };
         selection.used_bytes = render(fx, ev, &selection).len();
         selection
@@ -140,6 +146,7 @@ pub fn render(fx: &Fixture, ev: &Event, selection: &Selection) -> String {
         && selection.pointer_ids.is_empty()
         && selection.omitted_notes.is_empty()
         && selection.feedback_line.is_none()
+        && selection.held_laws.is_empty()
     {
         return String::new();
     }
@@ -212,12 +219,21 @@ pub(crate) fn excerpt_text(
 /// Rendered payload bytes, including grouped pointers and omission notices.
 /// `real` is real use: pointer lines name their ids, so opening one is attributable.
 /// Benchmark mode keeps the legacy bytes.
+/// Importance from which a law is marked critical in real deliveries (laws marked always
+/// are critical too).
+pub(crate) const CRITICAL_IMPORTANCE: f64 = 0.95;
+
 pub(crate) fn render_content(fx: &Fixture, selection: &Selection, real: bool) -> String {
     let mut content = String::new();
     for id in &selection.full_ids {
         if let Some(item) = fx.items.iter().find(|item| &item.id == id) {
+            // Real mode marks the laws that matter most, so they stand out in a long delivery.
             let reason = if item.kind == Kind::Law {
-                "law · "
+                if real && (item.triggers.always || item.importance >= CRITICAL_IMPORTANCE) {
+                    "law · critical · "
+                } else {
+                    "law · "
+                }
             } else {
                 ""
             };
@@ -226,8 +242,9 @@ pub(crate) fn render_content(fx: &Fixture, selection: &Selection, real: bool) ->
                 inline(&item.scope),
                 inline(id),
                 real.then(|| {
+                    // An intention is fulfilled by one delivery: it always goes out whole.
                     excerpt_text(
-                        item.kind == Kind::Law,
+                        item.kind == Kind::Law || crate::cue::once(item),
                         &item.body,
                         &item.scope,
                         id,
@@ -266,6 +283,33 @@ pub(crate) fn render_content(fx: &Fixture, selection: &Selection, real: bool) ->
             entries.len(),
             listed.join(", ")
         ));
+    }
+    let mut held: BTreeMap<&str, Vec<(String, String)>> = BTreeMap::new();
+    for id in &selection.held_laws {
+        if let Some(item) = fx.items.iter().find(|item| &item.id == id) {
+            held.entry(&item.scope).or_default().push((
+                inline(id),
+                format!(
+                    "{}: {}",
+                    inline(id),
+                    inline(&item.title.chars().take(80).collect::<String>())
+                ),
+            ));
+        }
+    }
+    for (scope, entries) in held {
+        let scope = inline(scope);
+        let listed: Vec<&str> = entries.iter().map(|(_, line)| line.as_str()).collect();
+        let ids: Vec<&str> = entries.iter().map(|(id, _)| id.as_str()).collect();
+        content.push_str(&format!(
+            "+{} laws held back on {scope} ({}) → elo context {scope} --ids {}\n",
+            entries.len(),
+            listed.join(", "),
+            ids.join(",")
+        ));
+    }
+    if let Some(line) = &selection.law_reminder {
+        content.push_str(&format!("{}\n", escape(line)));
     }
     for (count, keyword) in &selection.omitted_notes {
         content.push_str(&format!(

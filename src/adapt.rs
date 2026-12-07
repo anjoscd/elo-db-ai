@@ -26,6 +26,9 @@ pub fn event(format: Format, name: &str) -> Option<&'static str> {
         }
         "PreToolUse" if matches!(format, Format::Claude | Format::Codex) => Some("pre-tool-use"),
         "PostToolUse" if matches!(format, Format::Claude | Format::Codex) => Some("post-tool-use"),
+        "post-tool-use-failure" | "PostToolUseFailure" if format == Format::Claude => {
+            Some("post-tool-use-failure")
+        }
         "BeforeAgent" if format == Format::Gemini => Some("user-prompt-submit"),
         "BeforeTool" if format == Format::Gemini => Some("pre-tool-use"),
         "AfterTool" if format == Format::Gemini => Some("post-tool-use"),
@@ -55,6 +58,7 @@ pub fn external_event(format: Format, event: &str) -> &'static str {
         (_, "user-prompt-submit") => "UserPromptSubmit",
         (_, "session-start") => "SessionStart",
         (_, "pre-tool-use") => "PreToolUse",
+        (_, "post-tool-use-failure") => "PostToolUseFailure",
         _ => "PostToolUse",
     }
 }
@@ -127,6 +131,10 @@ pub fn context(format: Format, event: &str, text: Option<&str>) -> Option<String
     }
     let text = text.filter(|s| !s.is_empty())?;
     let value = match format {
+        // After a tool, Claude reads context only as JSON.
+        Format::Claude if matches!(event, "post-tool-use" | "post-tool-use-failure") => {
+            json!({"hookSpecificOutput":{"hookEventName":external_event(format,event),"additionalContext":text}})
+        }
         Format::Claude => return Some(text.to_owned()),
         Format::Codex => {
             json!({"hookSpecificOutput":{"hookEventName":external_event(format,event),"additionalContext":text}})

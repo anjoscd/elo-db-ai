@@ -122,6 +122,10 @@ pub struct Hook {
     pub law_titles_on_repeat: bool,
     pub keep_state_on_resume: bool,
     pub pointer_min_score: f64,
+    /// Most laws delivered in full per real prompt on keywords alone; the rest go out as one
+    /// pointer line. Laws marked always or tied to a touched file are never held back.
+    /// Zero turns the limit off.
+    pub max_full_laws: usize,
 }
 
 impl Default for Hook {
@@ -131,6 +135,7 @@ impl Default for Hook {
             law_titles_on_repeat: true,
             keep_state_on_resume: true,
             pointer_min_score: 0.7,
+            max_full_laws: 6,
         }
     }
 }

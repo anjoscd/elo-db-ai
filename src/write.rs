@@ -56,6 +56,23 @@ fn validate(entry: &NewEntry, now: i64) -> Result<(), WriteError> {
     if !KINDS.contains(&entry.kind.as_str()) {
         return refuse(format!("unknown kind {:?}", entry.kind));
     }
+    for keyword in &entry.triggers {
+        if keyword.trim().to_lowercase().starts_with("on:")
+            && !crate::cue::known_event_keyword(keyword)
+        {
+            return refuse(format!(
+                "unknown event {keyword:?} (use on:fail, on:once or on:YYYY-MM-DD)"
+            ));
+        }
+        if keyword.trim().eq_ignore_ascii_case(crate::cue::ON_ONCE)
+            && matches!(entry.kind.as_str(), "law" | "rule")
+        {
+            return refuse(format!(
+                "a {} cannot be on:once (it would expire after one delivery)",
+                entry.kind
+            ));
+        }
+    }
     if !valid_scope(&entry.scope) {
         return refuse(format!(
             "invalid scope {:?} (use global, project:NAME or link:NAME)",

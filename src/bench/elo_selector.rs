@@ -194,15 +194,22 @@ struct Scope {
     links: BTreeSet<String>,
 }
 
+/// The deepest configured project whose root holds `cwd`.
+pub(crate) fn primary_project(
+    projects: &[super::super::config::Project],
+    cwd: &str,
+) -> Option<String> {
+    let root_of = |p: &super::super::config::Project| p.root.to_string_lossy().to_string();
+    projects
+        .iter()
+        .filter(|p| under(cwd, &root_of(p)))
+        .max_by_key(|p| normalized_path(&root_of(p)).components().count())
+        .map(|p| p.name.clone())
+}
+
 fn resolve(fx: &Fixture, ev: &Event, touched: &[String], text: &str) -> Scope {
     let root_of = |p: &super::super::config::Project| p.root.to_string_lossy().to_string();
-    let primary = fx
-        .config
-        .projects
-        .iter()
-        .filter(|p| under(&ev.cwd, &root_of(p)))
-        .max_by_key(|p| normalized_path(&root_of(p)).components().count())
-        .map(|p| p.name.clone());
+    let primary = primary_project(&fx.config.projects, &ev.cwd);
     let mut projects: BTreeSet<String> = primary.iter().cloned().collect();
     let descendants = fx
         .config
@@ -299,6 +306,7 @@ fn keyword_matches(item: &Item, text: &str) -> usize {
     item.triggers
         .keywords
         .iter()
+        .filter(|k| !crate::cue::is_event_keyword(k))
         .map(|k| normalize(k))
         .filter(|k| !k.is_empty() && has_word(text, k))
         .collect::<std::collections::BTreeSet<_>>()
@@ -519,6 +527,34 @@ fn finalize_pointers(
     selection.omitted_pointers = dropped;
 }
 
+/// Laws delivered in full at once from which the first ones are recalled at the end: a long
+/// delivery buries what opens it, and the end is read last.
+const LAW_REMINDER_MIN: usize = 4;
+
+/// The titles of the first two full laws, once at least [`LAW_REMINDER_MIN`] go out.
+fn law_reminder(fx: &Fixture, full_ids: &[String]) -> Option<String> {
+    let laws: Vec<&Item> = full_ids
+        .iter()
+        .filter_map(|id| fx.items.iter().find(|i| &i.id == id && i.kind == Kind::Law))
+        .collect();
+    if laws.len() < LAW_REMINDER_MIN {
+        return None;
+    }
+    let titles: Vec<String> = laws
+        .iter()
+        .take(2)
+        .map(|law| {
+            let title = if law.title.trim().is_empty() {
+                law.id.as_str()
+            } else {
+                law.title.trim()
+            };
+            title.chars().take(80).collect()
+        })
+        .collect();
+    Some(format!("Above all: {}", titles.join("; ")))
+}
+
 /// Drop the lowest-ranked pointers until the final rendered output fits the budget.
 /// `used_bytes` is recalculated with `render`, so it always reflects the final state.
 fn trim_pointers_to_budget(fx: &Fixture, ev: &Event, selection: &mut Selection) {
@@ -531,6 +567,13 @@ fn trim_pointers_to_budget(fx: &Fixture, ev: &Event, selection: &mut Selection) 
     while selection.used_bytes > budget && !selection.pointer_ids.is_empty() {
         selection.pointer_ids.pop();
         selection.omitted_pointers += 1;
+        selection.used_bytes = render(fx, ev, selection).len();
+    }
+    // Then the law reminder, then the held-law entries, give way.
+    if selection.used_bytes > budget && selection.law_reminder.take().is_some() {
+        selection.used_bytes = render(fx, ev, selection).len();
+    }
+    while selection.used_bytes > budget && selection.held_laws.pop().is_some() {
         selection.used_bytes = render(fx, ev, selection).len();
     }
     if selection.used_bytes > budget {
@@ -768,7 +811,8 @@ impl Selector for E1 {
         // Globals promoted by a specific match: (promoted score, plain score, id).
         let mut boosted: Vec<(f64, f64, String)> = Vec::new();
         let mut indexed = BTreeSet::new();
-        let mut laws: Vec<&Item> = Vec::new();
+        // Each law with whether it is forced (always, or a touched file) and its strength.
+        let mut laws: Vec<(&Item, bool, f64)> = Vec::new();
         let mut scored: Vec<(f64, &Item)> = Vec::new();
         // Each cross-project pointer candidate stores the item and how many of its keywords matched.
         let mut cross_project_pointers: Vec<(&Item, usize)> = Vec::new();
@@ -777,6 +821,7 @@ impl Selector for E1 {
                 .triggers
                 .keywords
                 .iter()
+                .filter(|k| !crate::cue::is_event_keyword(k))
                 .filter(|k| {
                     has_word(
                         if item.kind == Kind::Law {
@@ -793,10 +838,13 @@ impl Selector for E1 {
                 .paths
                 .iter()
                 .any(|p| touched.iter().any(|t| path_matches(p, t)));
-            if ev.allowed_scopes.is_empty() && item.kind == Kind::Note && !path_hit {
+            // An `on:YYYY-MM-DD` keyword makes the item go out like an always item from
+            // that day on (a dated note too).
+            let due = now.is_some_and(|n| crate::cue::due(item, n.date_naive()));
+            if ev.allowed_scopes.is_empty() && item.kind == Kind::Note && !path_hit && !due {
                 continue;
             }
-            let always = item.triggers.always
+            let always = (item.triggers.always || due)
                 && !crate::stats::demoted(item, fx.config.workspace.demote_bad_min);
             let project_scope_allowed = eligible(&scope, item);
             let project_keyword = item.scope.starts_with("project:")
@@ -820,7 +868,16 @@ impl Selector for E1 {
                 continue;
             }
             if item.kind == Kind::Law {
-                laws.push(item);
+                // A keyword shared by many items says little about this law: each matched
+                // keyword weighs 1 / (1 + ln(fan)), fan being how many items carry it.
+                let strength: f64 = kw
+                    .iter()
+                    .map(|k| {
+                        let fan = (*df.get(&normalize(k)).unwrap_or(&1)).max(1) as f64;
+                        1.0 / (1.0 + fan.ln())
+                    })
+                    .sum();
+                laws.push((item, path_hit || always, strength));
                 continue;
             }
             if real_mode
@@ -850,6 +907,7 @@ impl Selector for E1 {
             let boost = item.scope == "global" && specific && !path_hit;
             if is_note(item)
                 && !path_hit
+                && !due
                 && keyword_matches(item, &text) < 2
                 && !(real_mode && specific)
             {
@@ -859,6 +917,8 @@ impl Selector for E1 {
             if kw.is_empty()
                 && !path_hit
                 && always
+                // An intention goes out whole once, never as a pointer forever.
+                && !crate::cue::once(item)
                 && fx.config.workspace.index_over_bytes > 0
                 && item.body.len() as u64 > fx.config.workspace.index_over_bytes
             {
@@ -944,9 +1004,27 @@ impl Selector for E1 {
             Selection::new(fx, ev, ids.to_vec(), ptr.to_vec()).used_bytes <= budget
         };
         // Served laws stay silent in real prompts until compaction or session-start.
-        laws.sort_by(|a, b| a.id.cmp(&b.id));
+        // Real mode: forced laws first, then the strongest match, so the critical ones open the
+        // delivery; past `max_full_laws` keyword-only laws are held back as one pointer line.
+        // Benchmark mode keeps the legacy id order and no limit.
+        let real_mode = ev.allowed_scopes.is_empty();
+        if real_mode {
+            laws.sort_by(|a, b| {
+                b.1.cmp(&a.1)
+                    .then_with(|| b.2.total_cmp(&a.2))
+                    .then_with(|| b.0.importance.total_cmp(&a.0.importance))
+                    .then_with(|| a.0.id.cmp(&b.0.id))
+            });
+        } else {
+            laws.sort_by(|a, b| a.0.id.cmp(&b.0.id));
+        }
+        let max_full_laws = fx.config.hook.max_full_laws;
+        let mut keyword_laws = 0;
+        let mut held_laws: Vec<String> = Vec::new();
         let mut law_reminders: Vec<String> = Vec::new();
-        for law in laws {
+        // Keyword laws delivered in full, in order: the last ones give way to the held line.
+        let mut keyword_full: Vec<String> = Vec::new();
+        for (law, forced, _) in laws {
             // In real mode a law is skipped only while it is the version delivered in full; a
             // missing version (a session saved by an older release) counts as changed.
             let unchanged = !ev.allowed_scopes.is_empty()
@@ -961,12 +1039,34 @@ impl Selector for E1 {
                 }
                 continue;
             }
+            if real_mode && !forced && max_full_laws > 0 && keyword_laws >= max_full_laws {
+                held_laws.push(law.id.clone());
+                continue;
+            }
             let mut next = full.clone();
             next.push(law.id.clone());
             if fits(&next, &[]) {
                 full = next;
+                keyword_laws += usize::from(!forced);
+                if !forced {
+                    keyword_full.push(law.id.clone());
+                }
+            } else if real_mode && !forced {
+                // A keyword law that does not fit is named on the held-back line, never dropped
+                // unseen. A forced one that does not fit stays a coverage overflow.
+                held_laws.push(law.id.clone());
             }
         }
+        // The held-back law line keeps its room: the other layers fit around it.
+        let held_room = held_laws.clone();
+        let fits = |ids: &[String], ptr: &[String]| {
+            let mut next = Selection::new(fx, ev, ids.to_vec(), ptr.to_vec());
+            if real_mode && !held_room.is_empty() {
+                next.held_laws = held_room.clone();
+                next.used_bytes = render(fx, ev, &next).len();
+            }
+            next.used_bytes <= budget
+        };
         // Then layers in order with their quota of the remaining budget; leftovers become pointers.
         scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
         let quotas = [
@@ -1254,6 +1354,25 @@ impl Selector for E1 {
                 .retain(|id| fx.items.iter().any(|item| &item.id == id && path_hit(item)));
             selection.omitted_notes.clear();
             selection.omitted_pointers = 0;
+        }
+        selection.held_laws = held_laws;
+        if real_mode {
+            selection.law_reminder = law_reminder(fx, &selection.full_ids);
+            // The held line must not push the delivery past the budget: the last keyword laws
+            // in full move to it (a title costs far less than a body) until everything fits.
+            let budget = fx.config.workspace.budget_bytes as usize;
+            while !selection.held_laws.is_empty() && render(fx, ev, &selection).len() > budget {
+                // Pointers go first; only then does a law in full give way.
+                if selection.pointer_ids.pop().is_some() {
+                    selection.omitted_pointers += 1;
+                    continue;
+                }
+                let Some(id) = keyword_full.pop() else { break };
+                selection.full_ids.retain(|f| f != &id);
+                selection.law_versions.remove(&id);
+                selection.held_laws.insert(0, id);
+                selection.law_reminder = law_reminder(fx, &selection.full_ids);
+            }
         }
         trim_pointers_to_budget(fx, ev, &mut selection);
         if real_prompt && fx.config.shadow.enabled {
@@ -3127,5 +3246,152 @@ mod scope_v2_tests {
         assert!(resolve(&fx, &ev, &[], "").projects.is_empty());
         ev.cwd = "Exemplo".into();
         assert!(resolve(&fx, &ev, &[], "").projects.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod law_limit_tests {
+    use super::super::fixture::{Kind, Status};
+    use super::super::selector::{render, Selector, SessionState};
+    use super::E1;
+
+    /// Nine global laws on "zebra" (law-0 also on the rarer "stripe") and one always law.
+    fn fixture(benchmark: bool) -> (super::super::fixture::Fixture, super::super::fixture::Event) {
+        let mut fx = super::super::load_fixture("bench/fixture/v0").unwrap();
+        fx.config.workspace.budget_bytes = 100_000;
+        let base = fx
+            .items
+            .iter()
+            .find(|i| i.kind == Kind::Law)
+            .cloned()
+            .expect("fixture has a law");
+        fx.items = (0..10)
+            .map(|n| {
+                let mut it = base.clone();
+                it.id = format!("law-{n}");
+                it.title = format!("Title {n}");
+                it.body = format!("Body {n}");
+                it.status = Status::Active;
+                it.scope = "global".into();
+                it.triggers.keywords = vec!["zebra".into()];
+                it.triggers.paths.clear();
+                it.triggers.always = n == 9;
+                it.importance = 0.5;
+                it.expires_at = None;
+                it.updated_at = "2026-01-09T00:00:00Z".into();
+                it
+            })
+            .collect();
+        fx.items[0].triggers.keywords.push("stripe".into());
+        let mut ev = fx.events[0].clone();
+        ev.event_type = "user-prompt-submit".into();
+        ev.prompt = Some("zebra stripe".into());
+        ev.now = "2026-01-10T00:00:00Z".into();
+        ev.cwd = ".".into();
+        ev.allowed_scopes = if benchmark {
+            ["project:other".to_string()].into_iter().collect()
+        } else {
+            Default::default()
+        };
+        (fx, ev)
+    }
+
+    #[test]
+    fn keyword_laws_past_the_limit_are_held_back_in_one_line() {
+        let (fx, ev) = fixture(false);
+        let mut state = SessionState::default();
+        let selection = E1.select(&fx, &ev, &mut state);
+        // The always law opens, then the strongest match, then the rest by id; six on keywords.
+        assert_eq!(
+            selection.full_ids,
+            ["law-9", "law-0", "law-1", "law-2", "law-3", "law-4", "law-5"]
+        );
+        assert_eq!(selection.held_laws, ["law-6", "law-7", "law-8"]);
+        let out = render(&fx, &ev, &selection);
+        assert!(out.contains(
+            "+3 laws held back on global (law-6: Title 6, law-7: Title 7, law-8: Title 8) → \
+             elo context global --ids law-6,law-7,law-8"
+        ));
+        assert!(out.contains("Above all: Title 9; Title 0"));
+        assert!(out.contains("[law · critical · global · via keyword] law-9:"));
+        assert!(out.contains("[law · global · via keyword] law-0:"));
+        state.record(&ev, &selection);
+        assert!(
+            !state.served.contains("law-6"),
+            "a held law is not delivered"
+        );
+    }
+
+    #[test]
+    fn zero_turns_the_limit_off_and_benchmark_mode_is_unchanged() {
+        let (mut fx, ev) = fixture(false);
+        fx.config.hook.max_full_laws = 0;
+        let selection = E1.select(&fx, &ev, &mut SessionState::default());
+        assert_eq!(selection.full_ids.len(), 10);
+        assert!(selection.held_laws.is_empty());
+        let (fx, ev) = fixture(true);
+        let selection = E1.select(&fx, &ev, &mut SessionState::default());
+        assert_eq!(selection.full_ids.len(), 10);
+        assert_eq!(selection.full_ids[0], "law-0");
+        assert!(selection.held_laws.is_empty() && selection.law_reminder.is_none());
+    }
+
+    #[test]
+    fn the_reminder_then_held_entries_give_way_to_the_budget() {
+        let (mut fx, ev) = fixture(false);
+        let mut selection = E1.select(&fx, &ev, &mut SessionState::default());
+        let mut bare = selection.clone();
+        bare.law_reminder = None;
+        bare.held_laws.truncate(1);
+        fx.config.workspace.budget_bytes = render(&fx, &ev, &bare).len() as u64;
+        super::trim_pointers_to_budget(&fx, &ev, &mut selection);
+        assert!(selection.law_reminder.is_none());
+        assert_eq!(selection.held_laws, ["law-6"]);
+        assert!(selection.used_bytes <= fx.config.workspace.budget_bytes as usize);
+    }
+
+    #[test]
+    fn other_items_fit_around_the_held_back_line() {
+        let (mut fx, ev) = fixture(false);
+        let laws_only = E1.select(&fx, &ev, &mut SessionState::default());
+        let mut rule = fx.items[1].clone();
+        rule.id = "rule-big".into();
+        rule.kind = Kind::Rule;
+        rule.triggers.always = false;
+        rule.body = "zebra ".repeat(60);
+        fx.items.push(rule);
+        let mut tight = laws_only.clone();
+        tight.law_reminder = None;
+        fx.config.workspace.budget_bytes = render(&fx, &ev, &tight).len() as u64 + 40;
+        let selection = E1.select(&fx, &ev, &mut SessionState::default());
+        assert_eq!(selection.held_laws, ["law-6", "law-7", "law-8"]);
+        assert!(!selection.full_ids.contains(&"rule-big".to_string()));
+    }
+
+    #[test]
+    fn the_held_line_never_pushes_past_the_budget() {
+        let (mut fx, ev) = fixture(false);
+        for item in &mut fx.items {
+            item.body = format!("{} {}", item.body, "x".repeat(200));
+        }
+        let all = E1.select(&fx, &ev, &mut SessionState::default());
+        let mut three = all.clone();
+        three.full_ids.truncate(3);
+        three.held_laws.clear();
+        three.law_reminder = None;
+        let budget = render(&fx, &ev, &three).len() + 5;
+        fx.config.workspace.budget_bytes = budget as u64;
+        let selection = E1.select(&fx, &ev, &mut SessionState::default());
+        assert!(!selection.held_laws.is_empty());
+        assert!(render(&fx, &ev, &selection).len() <= budget);
+    }
+
+    #[test]
+    fn few_laws_get_no_reminder() {
+        let (mut fx, ev) = fixture(false);
+        fx.items.truncate(3);
+        let selection = E1.select(&fx, &ev, &mut SessionState::default());
+        assert_eq!(selection.full_ids.len(), 3);
+        assert!(selection.law_reminder.is_none());
     }
 }

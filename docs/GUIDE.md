@@ -124,7 +124,11 @@ Long non-law bodies reach the agent in layers: the hook sends the title and the 
 
 Real prompt ranking accepts `[ranking] use_bonus = 0.05`, `unused_penalty = 0.05`, and `recent_bonus = 0.03`; setting all three to zero restores the previous ranking. `elo explain <id>` shows current adjustments; laws, eligibility, abstention and benchmarks are unchanged.
 
-`elo add --triggers` sets keywords. To supply path triggers or `always`, import JSONL. For example, save this single line as `memory.jsonl`:
+`[hook] max_full_laws = 6` (since 0.3.17) caps the laws delivered in full on keywords alone in one real prompt; laws marked always or tied to a touched file are never held back. The strongest match goes first (a keyword shared by many items weighs less). The rest go out as one line, `+N laws held back on <scope> (id: title, …) → elo context <scope> --ids …`, and stay undelivered, so they come back in full on a later prompt that names them. When four or more laws go out in full, a last line repeats the titles of the first two (`Above all: …`). Laws marked always or with importance 0.95 or more are tagged `law · critical`. Zero turns the cap off; benchmarks keep the previous policy.
+
+Since 0.3.17, `elo add --paths a,b` sets file triggers, and three event keywords go in `--triggers`. `on:fail` delivers the item in full when a shell command or test fails (the agent's failure event, or output such as `test result: FAILED`, `panicked at`, `error[E…`), once per session. `on:YYYY-MM-DD` delivers it from that day on, as if it were marked always. `on:once` makes an intention: with `--paths`, it is delivered in full the first time the agent touches the file, then it expires (not for laws or rules). Event keywords never match prompt words; unknown `on:` keywords are refused. For Claude Code, run `elo setup` again to add the `PostToolUseFailure` hook.
+
+`elo add --triggers` sets keywords. To supply `always`, import JSONL. For example, save this single line as `memory.jsonl`:
 
 ```json
 {"id":"rule-auth","kind":"rule","scope":"global","title":"Authentication checks","body":"Validate permissions before changing account data.","keywords":["authentication"],"paths":["src/auth/*"]}

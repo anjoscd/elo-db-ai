@@ -32,6 +32,7 @@ pub fn render(tool: Tool, project: bool) -> String {
                 "UserPromptSubmit",
                 "PreToolUse",
                 "PostToolUse",
+                "PostToolUseFailure",
             ],
         ),
         Tool::Codex => (

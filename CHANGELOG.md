@@ -2,6 +2,22 @@
 
 What changed in each version, in plain words. Each item says what was wrong before and what happens now. Full details are in [docs/SPEC.md](docs/SPEC.md).
 
+## [0.3.17]
+
+### What's new
+
+- **Fewer laws at once.** Before, a prompt could bring up to 28 laws in full, and the important ones got lost in the middle. Now at most 6 laws go out in full on keywords alone. The strongest match comes first. The others go out in one line with their titles and come back in full on a later prompt that names them. Laws marked always, or tied to a file being touched, are never held back. In the real log, deliveries with 7 or more laws went from 186 to 61, and none went past the byte budget. To change the limit, set `max_full_laws` in the `[hook]` section; zero turns it off.
+- **The first laws are repeated at the end.** When 4 or more laws go out in full, the last line repeats the titles of the first two, because the end of a long text is read last.
+- **Critical laws are marked.** Laws marked always, or with importance 0.95 or more, now say "critical".
+- **Reminders when something fails.** Before, ELO only spoke when you typed or when the agent touched a file. Now an item with the keyword `on:fail` is delivered when a command or test fails, once per session.
+- **Reminders from a date.** An item with the keyword `on:2026-12-20` is delivered from that day on.
+- **Reminders for one moment.** An item with `on:once` and a file is delivered the first time the agent touches that file, and then it expires.
+- **File triggers from the command line.** `elo add --paths` ties an item to files without importing JSONL.
+
+### Before you upgrade
+
+For Claude Code, run `elo setup` again to add the hook for failed commands.
+
 ## [0.3.16]
 
 ### What's new
