@@ -80,9 +80,12 @@ fn shadow_hook_is_silent_scoped_and_never_fails() {
         "only the active project's rule"
     );
 
-    // Garbage input or a folder without .elo never breaks the session.
+    // Garbage input or a folder without .elo never breaks the session. The child runs in a
+    // folder of its own: from the source tree it would find and log into a real workspace.
+    let elsewhere = TempDir::new().expect("tmp");
     let mut child = elo()
         .args(["hook", "user-prompt-submit", "--shadow"])
+        .current_dir(elsewhere.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()

@@ -112,7 +112,7 @@ elo gain --since 7d
 
 `elo forget <id>` refuses only when a direct predecessor is not archived, and suggests `elo forget --chain <id>`. Use `--chain` to archive the selected item and all transitive predecessors in one transaction, including predecessors reached through archived items. Cycles terminate safely; successors are unchanged. Each newly archived id is printed on its own line, followed by a total. An already archived target is accepted with `--chain` (zero changes if the whole chain is archived); a missing target is an error. Rows and replacement links are retained.
 
-`elo add` saves first and then warns about up to three active items with a similar title and body (or an identical body), so a duplicate can be superseded or forgotten; nothing is changed for you. `elo recall` and `elo map query --contains` understand identifiers: `paymentRetry`, `payment_retry` and `PaymentRetry` find one another. `elo recall` lists items holding every word first; when they are fewer than the limit, items holding only some of the words follow, marked `(some words)` (`partial: true` in JSON), so a question in plain language still finds the item. Question and function words such as `what` or `para` never bring a partial hit on their own.
+`elo add` saves first and then warns about up to three active items with a similar title and body (or an identical body), so a duplicate can be superseded or forgotten; nothing is changed for you. `elo recall` and `elo map query --contains` understand identifiers: `paymentRetry`, `payment_retry` and `PaymentRetry` find one another. `elo recall` lists items holding every word first; when they are fewer than the limit, items holding only some of the words follow, marked `(some words)` (`partial: true` in JSON), so a question in plain language still finds the item. Question and function words such as `what` or `para` never bring a partial hit on their own. Since 0.3.16, `doctors` also finds `doctor`, items holding more different words of the question rank higher, and a question that names a time (`last week`, `in March`, `semana passada`, `há 3 dias`) prefers items recorded then, on your local calendar; `elo recall yesterday` lists yesterday's items, marked `(by date)`.
 
 Long non-law bodies reach the agent in layers: the hook sends the title and the opening sentence with the command that opens the rest (`… (full: elo context <scope> --ids <id>)`); laws are never summarized. `[hook] full_max_bytes` in `elo.toml` sets the limit (default 360 bytes; 0 sends every body whole). `elo gain` shows, for a window (default 7 days), the bytes delivered, the bytes saved by pointers and excerpts (opened excerpts saved nothing) and what was used; history it cannot prove is reported as not measured, never estimated.
 
@@ -285,8 +285,10 @@ as `role: content`. Evidence annotations and answers are not indexed. Session da
 set note timestamps; the question date sets the recall clock. Importance remains
 at its default. Ranking uses the same engine as `elo recall`: every-word matches first, then
 items holding some of the words. Inserts are batched in one transaction per question.
-Reference run (LongMemEval_S, 470 questions, about 70 s in release): recall_any@5
-0.970, recall_all@5 0.855, ndcg@5 0.894; recall_any@10 0.983.
+Reference run (LongMemEval_S, 470 questions, about 130 s in release): recall_any@5
+0.981, recall_all@5 0.875, ndcg@5 0.901; recall_any@10 0.989 (0.3.15: 0.970, 0.855,
+0.894; 0.983). Set `ELO_LONGMEMEVAL_DUMP=<file>` to write one JSON line per question
+(question, evidence, top 10 sessions and their dates) for error analysis.
 
 Questions ending in `_abs` are excluded before `--limit` (which counts eligible
 questions). Default cutoffs are 5 and 10; `--k` accepts positive integers separated

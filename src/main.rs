@@ -595,6 +595,7 @@ fn execute(cli: Cli) -> Result<ExitCode, AppError> {
                     scope,
                     kind,
                     limit,
+                    zone: Default::default(), // recall_now uses the local calendar
                 },
             )?;
             let mut out = std::io::stdout().lock();

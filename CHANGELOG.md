@@ -2,6 +2,16 @@
 
 What changed in each version, in plain words. Each item says what was wrong before and what happens now. Full details are in [docs/SPEC.md](docs/SPEC.md).
 
+## [0.3.16]
+
+### What's new
+
+- **Search understands time.** Before, `elo recall` ignored words like "last week" or "in March" and always favored the newest items. Now a question that names a time prefers the items recorded then, on your local calendar. It works in English and Portuguese: "yesterday", "two weeks ago", "last Saturday", "last month", "past two months", "in March 2024", "since July", "semana passada", "há 3 dias", "desde março". "Last week" is the previous week, Monday to Sunday.
+- **Asking only about a time lists that time.** `elo recall "o que mudou ontem?"` now shows the items recorded yesterday. They are marked "(by date)". Before, it found nothing, or an old item that happened to contain the word "yesterday".
+- **Plural and verb forms find each other.** Before, searching "doctors" did not find "doctor", and "visited" did not find "visit". Now English words are also searched in their other forms. Only whole words count, so "keys" finds "key" and "notes" finds "note", but not "notebook".
+- **Items that answer more of the question come first.** Before, an item that repeated one word many times could rank above one that had several different words of the question. Now, for questions with two or more words, each item gets a share for how many of the question's words it holds, rare words counting more. One-word searches rank as before.
+- **Measured on the public benchmark.** In the LongMemEval test, the right session now shows up in the top 5 results 98.1% of the time (before, 97.0%). All the right sessions show up 87.5% of the time (before, 85.5%). Questions that span several conversations went from 71.1% to 76.9%, and questions about dates from 78.0% to 81.1%. Each change was tuned on half of the questions and checked on the other half.
+
 ## [0.3.15]
 
 ### What's new

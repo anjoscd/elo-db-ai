@@ -10,8 +10,8 @@ use crate::bench::fixture::{Item, Kind, Status};
 use crate::config::Config;
 use crate::hook::deliverable;
 use crate::live::{load_item, load_items};
-use crate::recall::{recall, Query, RecallError};
-use crate::store::{now_seconds, Store, StoreError, DATA_DIR, DB_FILE};
+use crate::recall::{Query, RecallError};
+use crate::store::{Store, StoreError, DATA_DIR, DB_FILE};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ContextError {
@@ -139,8 +139,9 @@ fn ranks(
         scope: scope.map(str::to_owned),
         kind: None,
         limit: usize::MAX,
+        zone: Default::default(),
     };
-    match recall(store, &query, now_seconds()) {
+    match crate::recall::recall_now(store, &query) {
         Ok(hits) => Ok(hits
             .into_iter()
             .enumerate()

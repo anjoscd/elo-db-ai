@@ -116,6 +116,12 @@ pub fn measure(path: &Path, ks: &[usize], limit: Option<usize>) -> Result<Report
         return Err(Error::Invalid("k must be positive".into()));
     }
     let questions: Vec<Question> = serde_json::from_slice(&fs::read(path)?)?;
+    // Development aid: one JSON line per question (ranking, evidence and dates).
+    let dump = std::env::var_os("ELO_LONGMEMEVAL_DUMP")
+        .filter(|path| !path.is_empty())
+        .map(fs::File::create)
+        .transpose()?
+        .map(std::cell::RefCell::new);
     let mut report = Report {
         measurement: "session retrieval",
         notice: NOTICE,
@@ -184,6 +190,22 @@ pub fn measure(path: &Path, ks: &[usize], limit: Option<usize>) -> Result<Report
             .collect();
         drop(store);
         temp.close()?;
+        if let Some(dump) = &dump {
+            use std::io::Write;
+            let dates: BTreeMap<_, _> = q
+                .haystack_session_ids
+                .iter()
+                .cloned()
+                .zip(q.haystack_dates.iter().cloned())
+                .collect();
+            let line = serde_json::json!({
+                "id": q.question_id, "type": q.question_type, "question": q.question,
+                "date": q.question_date, "evidence": evidence,
+                "evidence_dates": evidence.iter().map(|e| dates.get(e).cloned().unwrap_or_default()).collect::<Vec<_>>(),
+                "top": ranking.iter().take(10).map(|r| (r.clone(), dates.get(r).cloned().unwrap_or_default())).collect::<Vec<_>>(),
+            });
+            writeln!(dump.borrow_mut(), "{line}")?;
+        }
         let values = ks
             .iter()
             .map(|&k| (k, metrics(&ranking, &evidence, k)))

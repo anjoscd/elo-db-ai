@@ -264,6 +264,7 @@ fn call_tool(
                     scope: None,
                     kind: None,
                     limit: args["limit"].as_u64().unwrap_or(10) as usize,
+                    zone: Default::default(), // recall_now uses the local calendar
                 },
             )?;
             Ok(recall::render_text(&hits, false))

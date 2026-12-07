@@ -112,7 +112,7 @@ elo gain --since 7d
 
 `elo forget <id>` recusa somente quando um antecessor direto não está arquivado e sugere `elo forget --chain <id>`. Use `--chain` para arquivar o item escolhido e todos os antecessores transitivos em uma transação, inclusive os alcançados através de itens arquivados. Ciclos terminam com segurança; os sucessores não mudam. Cada id recém-arquivado aparece em uma linha, seguido do total. Com `--chain`, um alvo já arquivado é aceito (zero alterações se toda a cadeia estiver arquivada); um alvo inexistente gera erro. Os registros e vínculos de substituição são preservados.
 
-O `elo add` salva primeiro e depois avisa até três itens ativos com título e corpo parecidos (ou corpo idêntico), para você substituir ou esquecer o duplicado; nada é mudado sozinho. O `elo recall` e o `elo map query --contains` entendem identificadores: `paymentRetry`, `payment_retry` e `PaymentRetry` acham um ao outro. O `elo recall` lista primeiro os itens que têm todas as palavras; quando eles não chegam ao limite, vêm depois os que têm só algumas, marcados `(some words)` (`partial: true` no JSON), para que uma pergunta em linguagem comum ainda ache o item. Palavras de pergunta e de ligação, como `what` ou `para`, nunca trazem sozinhas um resultado parcial.
+O `elo add` salva primeiro e depois avisa até três itens ativos com título e corpo parecidos (ou corpo idêntico), para você substituir ou esquecer o duplicado; nada é mudado sozinho. O `elo recall` e o `elo map query --contains` entendem identificadores: `paymentRetry`, `payment_retry` e `PaymentRetry` acham um ao outro. O `elo recall` lista primeiro os itens que têm todas as palavras; quando eles não chegam ao limite, vêm depois os que têm só algumas, marcados `(some words)` (`partial: true` no JSON), para que uma pergunta em linguagem comum ainda ache o item. Palavras de pergunta e de ligação, como `what` ou `para`, nunca trazem sozinhas um resultado parcial. Desde a 0.3.16, `doctors` também acha `doctor`, itens com mais palavras diferentes da pergunta sobem, e uma pergunta que cita um tempo (`semana passada`, `em março`, `há 3 dias`, `last week`) prefere os itens gravados naquela época, no calendário local; `elo recall "o que mudou ontem"` lista os itens de ontem, marcados `(by date)`.
 
 Corpos longos que não são lei chegam ao agente em camadas: o gancho manda o título e a frase de abertura com o comando que abre o resto (`… (full: elo context <escopo> --ids <id>)`); leis não recebem esse resumo. `[hook] full_max_bytes` no `elo.toml` define o limite (padrão 360 bytes; 0 manda todo corpo inteiro). O `elo gain` mostra, num período (padrão 7 dias), os bytes entregues, os bytes poupados por ponteiros e resumos (resumo aberto não poupou nada) e o que foi usado; o histórico que ele não consegue provar aparece como não medido, nunca estimado.
 
@@ -285,8 +285,10 @@ Respostas e marcações de evidência não são indexadas. As datas das sessões
 os timestamps; a data da pergunta define o relógio da busca. O motor é o mesmo de
 `elo recall`: primeiro os itens com todas as palavras, depois os que têm só
 algumas, com importância padrão e inserções em uma transação por pergunta.
-Medição de referência (LongMemEval_S, 470 perguntas, cerca de 70 s em release):
-recall_any@5 0,970, recall_all@5 0,855, ndcg@5 0,894; recall_any@10 0,983.
+Medição de referência (LongMemEval_S, 470 perguntas, cerca de 130 s em release):
+recall_any@5 0,981, recall_all@5 0,875, ndcg@5 0,901; recall_any@10 0,989 (0.3.15:
+0,970, 0,855, 0,894; 0,983). Com `ELO_LONGMEMEVAL_DUMP=<arquivo>`, grava uma linha JSON
+por pergunta (pergunta, evidências, 10 primeiras sessões e suas datas) para analisar erros.
 
 Perguntas `_abs` são excluídas antes de aplicar `--limit`. Os valores padrão de
 `--k` são 5 e 10; aceita inteiros positivos separados por espaços ou vírgulas.
