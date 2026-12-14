@@ -2,6 +2,17 @@
 
 What changed in each version, in plain words. Each item says what was wrong before and what happens now. Full details are in [docs/SPEC.md](docs/SPEC.md).
 
+## [0.3.18]
+
+### What's new
+
+- **Common words no longer bring whole laws.** Before, one everyday word in a prompt, such as "site" or "plan", brought every law with that keyword in full, even when the prompt was about something else. Now you can list those words. A law brought by one of them alone goes out as a title, once per session. Laws marked always, or tied to a file being touched, still go out in full. Laws matched by a second keyword are treated as before. The list is `generic_words` in the `[hook]` section, and it starts empty, so nothing changes until you fill it.
+
+### Fixes
+
+- **The replay reads current logs.** Before, `elo bench --replay` skipped prompts recorded by recent versions, because their time is stored in seconds. Now it reads both formats.
+- **No false failure reminders after an edit.** Before, when a command edited files and ran a test, the text of the edited files could be read as the test's output, and a passing run brought the `on:fail` reminders. Now the text of the edited files is left out.
+
 ## [0.3.17]
 
 ### What's new

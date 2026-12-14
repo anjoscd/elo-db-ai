@@ -12,6 +12,7 @@ use crate::{hook, live, store::Store};
 
 #[derive(Deserialize)]
 struct Record {
+    #[serde(deserialize_with = "moment")]
     at: String,
     cwd: String,
     event_seq: u64,
@@ -23,6 +24,22 @@ struct Record {
     /// Agent-runtime messages are logged but, as in the hook, never select by prompt.
     #[serde(default)]
     automatic: bool,
+}
+
+/// The log holds RFC 3339 text (older lines) or Unix seconds (current ones).
+fn moment<'de, D: serde::Deserializer<'de>>(from: D) -> Result<String, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum At {
+        Seconds(i64),
+        Text(String),
+    }
+    Ok(match At::deserialize(from)? {
+        At::Text(text) => text,
+        At::Seconds(seconds) => chrono::DateTime::from_timestamp(seconds, 0)
+            .ok_or_else(|| serde::de::Error::custom("time out of range"))?
+            .to_rfc3339(),
+    })
 }
 
 fn prompt_event() -> String {
@@ -154,4 +171,23 @@ pub fn aggregate(
         full_items as f64 / prompt_events as f64
     };
     Ok(format!("events {}\nbytes p50/p95/total {} / {} / {}\nfull items per event (mean) {mean:.2}\nevents with 0 items {empty}\nevents with empty output {empty_output}\nevents without request {missing}\ninvalid lines {invalid}\n", prompt_events, percentile(50), percentile(95), bytes.iter().sum::<usize>()))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_log_time_is_read_as_text_or_seconds() {
+        let read = |at: &str| {
+            serde_json::from_str::<super::Record>(&format!(
+                r#"{{"at":{at},"cwd":".","event_seq":1,"session_id":"s"}}"#
+            ))
+            .map(|r| r.at)
+        };
+        assert_eq!(
+            read("\"2026-11-06T00:58:36Z\"").unwrap(),
+            "2026-11-06T00:58:36Z"
+        );
+        assert_eq!(read("1797270307").unwrap(), "2026-12-14T17:45:07+00:00");
+        assert!(read("null").is_err());
+    }
 }

@@ -59,7 +59,13 @@ impl SessionState {
         for (id, updated) in &selection.law_versions {
             self.law_full.insert(id.clone(), updated.clone());
         }
-        for id in &selection.pointer_ids {
+        // Only a title held by a generic word counts as shown: a law held by the limit keeps
+        // its title and its pointers on later prompts.
+        let titled = selection
+            .held_laws
+            .iter()
+            .filter(|id| selection.generic_laws.contains(id));
+        for id in selection.pointer_ids.iter().chain(titled) {
             self.pointed.insert(id.clone(), ev.event_seq);
         }
     }
@@ -78,8 +84,11 @@ pub struct Selection {
     pub omitted_pointers: usize,
     /// Optional agent self-evaluation request rendered inside the envelope.
     pub feedback_line: Option<String>,
-    /// Real mode: laws matched by keyword past `max_full_laws`, listed in one pointer line.
+    /// Real mode: laws past `max_full_laws`, or brought by one generic word alone, listed in
+    /// one pointer line.
     pub held_laws: Vec<String>,
+    /// The laws of this event brought by one generic word alone (see `[hook] generic_words`).
+    pub generic_laws: Vec<String>,
     /// Real mode: the titles of the first laws again at the end of a long delivery.
     pub law_reminder: Option<String>,
 }
@@ -97,6 +106,7 @@ impl Selection {
             omitted_pointers: 0,
             feedback_line: None,
             held_laws: vec![],
+            generic_laws: vec![],
             law_reminder: None,
         };
         selection.used_bytes = render(fx, ev, &selection).len();

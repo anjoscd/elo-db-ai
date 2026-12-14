@@ -126,6 +126,10 @@ pub struct Hook {
     /// pointer line. Laws marked always or tied to a touched file are never held back.
     /// Zero turns the limit off.
     pub max_full_laws: usize,
+    /// Keywords too common in this workspace to bring a law in full by themselves: a law
+    /// matched by one of them and nothing else goes out as a title, once per session.
+    /// Compared without case or accents. Empty turns the rule off.
+    pub generic_words: Vec<String>,
 }
 
 impl Default for Hook {
@@ -136,6 +140,7 @@ impl Default for Hook {
             keep_state_on_resume: true,
             pointer_min_score: 0.7,
             max_full_laws: 6,
+            generic_words: vec![],
         }
     }
 }

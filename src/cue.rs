@@ -494,7 +494,11 @@ pub fn failed(
                 out.push_str(&text.replace("\r\n", "\n"));
             }
             serde_json::Value::Array(values) => values.iter().for_each(|v| walk(v, out)),
-            serde_json::Value::Object(map) => map.values().for_each(|v| walk(v, out)),
+            // Claude Code sends the diff of the files a command edited beside its output.
+            serde_json::Value::Object(map) => map
+                .iter()
+                .filter(|(key, _)| *key != "bashEditDiff")
+                .for_each(|(_, v)| walk(v, out)),
             _ => {}
         }
     }
@@ -603,6 +607,26 @@ mod tests {
             Some(&out("ok\nFAIL src/a.test.js")),
             "npm test"
         ));
+        // The diff of the files a command edited is not what it printed, wherever it comes.
+        let diff = serde_json::json!({ "files": [{ "lines": ["+test result: FAILED"] }] });
+        let ok = "test result: ok. 8 passed; 0 failed";
+        for response in [
+            serde_json::json!({ "stdout": ok, "stderr": "", "bashEditDiff": diff }),
+            serde_json::json!({ "output": ok, "bashEditDiff": diff }),
+            serde_json::json!({ "result": { "stdout": ok }, "bashEditDiff": diff }),
+        ] {
+            assert!(!failed("Bash", false, Some(&response), "cargo test"));
+        }
+        // The same text under any other name still counts, and so does a real failure
+        // printed beside a diff.
+        for response in [
+            serde_json::json!({ "stdout": ok, "other": diff }),
+            serde_json::json!({ "stdout": "test result: FAILED", "bashEditDiff": diff }),
+            serde_json::json!({ "stdout": null, "stderr": null, "output": "test result: FAILED" }),
+            serde_json::json!({ "stdout": "", "error": { "message": "npm ERR! code 1" } }),
+        ] {
+            assert!(failed("Bash", false, Some(&response), "cargo test"));
+        }
         // Reading text that mentions a failure is not a failure.
         assert!(!failed("Read", false, Some(&failing), ""));
         assert!(!failed("Bash", false, Some(&failing), "cat notes.md"));

@@ -811,8 +811,16 @@ impl Selector for E1 {
         // Globals promoted by a specific match: (promoted score, plain score, id).
         let mut boosted: Vec<(f64, f64, String)> = Vec::new();
         let mut indexed = BTreeSet::new();
-        // Each law with whether it is forced (always, or a touched file) and its strength.
-        let mut laws: Vec<(&Item, bool, f64)> = Vec::new();
+        // Each law with whether it is forced (always, or a touched file), its strength and
+        // whether one generic word is all that brought it.
+        let mut laws: Vec<(&Item, bool, f64, bool)> = Vec::new();
+        let generic_words: BTreeSet<String> = fx
+            .config
+            .hook
+            .generic_words
+            .iter()
+            .map(|w| normalize(w))
+            .collect();
         let mut scored: Vec<(f64, &Item)> = Vec::new();
         // Each cross-project pointer candidate stores the item and how many of its keywords matched.
         let mut cross_project_pointers: Vec<(&Item, usize)> = Vec::new();
@@ -877,7 +885,10 @@ impl Selector for E1 {
                         1.0 / (1.0 + fan.ln())
                     })
                     .sum();
-                laws.push((item, path_hit || always, strength));
+                // The same word written twice (case, accents) is still one word.
+                let words: BTreeSet<String> = kw.iter().map(|k| normalize(k)).collect();
+                let generic = words.len() == 1 && words.is_subset(&generic_words);
+                laws.push((item, path_hit || always, strength, generic));
                 continue;
             }
             if real_mode
@@ -1021,10 +1032,11 @@ impl Selector for E1 {
         let max_full_laws = fx.config.hook.max_full_laws;
         let mut keyword_laws = 0;
         let mut held_laws: Vec<String> = Vec::new();
+        let mut generic_laws: Vec<String> = Vec::new();
         let mut law_reminders: Vec<String> = Vec::new();
         // Keyword laws delivered in full, in order: the last ones give way to the held line.
         let mut keyword_full: Vec<String> = Vec::new();
-        for (law, forced, _) in laws {
+        for (law, forced, _, generic) in laws {
             // In real mode a law is skipped only while it is the version delivered in full; a
             // missing version (a session saved by an older release) counts as changed.
             let unchanged = !ev.allowed_scopes.is_empty()
@@ -1036,6 +1048,16 @@ impl Selector for E1 {
                 if !ev.allowed_scopes.is_empty() {
                     // Benchmark mode keeps the legacy reminder line.
                     law_reminders.push(law.id.clone());
+                }
+                continue;
+            }
+            // One generic word says little about the prompt: the law is named once per session
+            // and never takes a place among the laws in full. A law the session already holds
+            // in an older version competes like any other keyword law, limit included.
+            if real_mode && !forced && generic && !state.served.contains(&law.id) {
+                if !state.pointed.contains_key(&law.id) {
+                    held_laws.push(law.id.clone());
+                    generic_laws.push(law.id.clone());
                 }
                 continue;
             }
@@ -1356,6 +1378,7 @@ impl Selector for E1 {
             selection.omitted_pointers = 0;
         }
         selection.held_laws = held_laws;
+        selection.generic_laws = generic_laws;
         if real_mode {
             selection.law_reminder = law_reminder(fx, &selection.full_ids);
             // The held line must not push the delivery past the budget: the last keyword laws
@@ -3320,6 +3343,83 @@ mod law_limit_tests {
             !state.served.contains("law-6"),
             "a held law is not delivered"
         );
+        // Without generic words a held law is not marked as shown: its title comes again.
+        assert!(!state.pointed.contains_key("law-6"));
+        state.law_full.clear();
+        assert!(E1
+            .select(&fx, &ev, &mut state)
+            .held_laws
+            .contains(&"law-8".to_string()));
+    }
+
+    #[test]
+    fn a_generic_word_alone_brings_only_the_title_once_per_session() {
+        let (mut fx, mut ev) = fixture(false);
+        fx.config.hook.generic_words = vec!["Zébra".into()];
+        fx.items.truncate(3);
+        fx.items[1].triggers.keywords.push("ZEBRA".into());
+        fx.items[2].triggers.always = true;
+        let mut state = SessionState::default();
+        // law-0 matches two words and law-2 is always: both whole. law-1 has one word, twice.
+        let selection = E1.select(&fx, &ev, &mut state);
+        assert_eq!(selection.full_ids, ["law-2", "law-0"]);
+        assert_eq!(selection.held_laws, ["law-1"]);
+        assert!(render(&fx, &ev, &selection).contains("held back on global (law-1: Title 1)"));
+        state.record(&ev, &selection);
+        // The title does not come again in the session.
+        ev.event_seq += 1;
+        let selection = E1.select(&fx, &ev, &mut state);
+        assert!(selection.held_laws.is_empty() && selection.full_ids.is_empty());
+        // A second word, or a touched file, brings the law whole even after its title.
+        fx.items[1].triggers.keywords.push("stripe".into());
+        let selection = E1.select(&fx, &ev, &mut state);
+        assert_eq!(selection.full_ids, ["law-1"]);
+        fx.items[1].triggers.keywords.pop();
+        fx.items[1].triggers.paths = vec!["src/a.rs".into()];
+        ev.tool_paths = Some(vec!["src/a.rs".into()]);
+        state.begin_event(&ev);
+        let selection = E1.select(&fx, &ev, &mut state);
+        assert_eq!(selection.full_ids, ["law-1"]);
+    }
+
+    #[test]
+    fn a_generic_law_takes_no_place_and_an_outdated_one_competes_for_one() {
+        let (mut fx, ev) = fixture(false);
+        fx.config.hook.generic_words = vec!["zebra".into()];
+        fx.config.hook.max_full_laws = 1;
+        fx.items[8].triggers.keywords = vec!["stripe".into()];
+        fx.items[0].triggers.keywords = vec!["zebra".into()];
+        let mut state = SessionState::default();
+        let selection = E1.select(&fx, &ev, &mut state);
+        assert_eq!(selection.full_ids, ["law-9", "law-8"]);
+        assert_eq!(selection.held_laws.len(), 8);
+        // The session holds an older text of law-3: it competes for the free place.
+        state.served.insert("law-3".into());
+        state.law_full.insert("law-3".into(), "old".into());
+        fx.items[8].triggers.keywords = vec!["other".into()];
+        let selection = E1.select(&fx, &ev, &mut state);
+        assert!(selection.full_ids.contains(&"law-3".to_string()));
+        // Two outdated laws and one place: the limit still holds one of them back.
+        state.served.insert("law-4".into());
+        state.law_full.insert("law-4".into(), "old".into());
+        let selection = E1.select(&fx, &ev, &mut state);
+        assert!(selection.held_laws.contains(&"law-4".to_string()));
+        // The strongest match is generic: it would open the delivery, yet the one place
+        // goes to a weaker law.
+        let (mut fx, ev) = fixture(false);
+        fx.config.hook.max_full_laws = 1;
+        fx.items[0].triggers.keywords = vec!["stripe".into()];
+        let selection = E1.select(&fx, &ev, &mut SessionState::default());
+        assert_eq!(selection.full_ids, ["law-9", "law-0"]);
+        fx.config.hook.generic_words = vec!["stripe".into()];
+        let selection = E1.select(&fx, &ev, &mut SessionState::default());
+        assert_eq!(selection.full_ids, ["law-9", "law-1"]);
+        assert_eq!(selection.generic_laws, ["law-0"]);
+        // Benchmark mode ignores the list.
+        let (mut fx, ev) = fixture(true);
+        fx.config.hook.generic_words = vec!["zebra".into()];
+        let selection = E1.select(&fx, &ev, &mut SessionState::default());
+        assert_eq!(selection.full_ids.len(), 10);
     }
 
     #[test]
